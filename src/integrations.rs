@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1510,15 +1510,16 @@ fn lastfm_queue_file_path() -> PathBuf {
 
 fn load_lastfm_session_from_disk() -> Option<LastFmSession> {
     let data = fs::read_to_string(lastfm_session_file_path()).ok()?;
-    let mut parsed: LastFmSession = serde_json::from_str(&data).ok()?;
+    let parsed: LastFmSession = serde_json::from_str(&data).ok()?;
 
     #[cfg(windows)]
     if let Some(ref cipher) = parsed.encrypted_session_key
         && let Some(decrypted) = dpapi_unprotect_string(cipher)
         && !decrypted.trim().is_empty()
     {
-        parsed.session_key = decrypted;
-        return Some(parsed);
+        let mut session = parsed;
+        session.session_key = decrypted;
+        return Some(session);
     }
 
     if parsed.session_key.trim().is_empty() {
@@ -1701,6 +1702,8 @@ const GITHUB_RELEASES_PAGE: &str = "https://github.com/egehansimarikk/Nocturne/r
 pub struct ReleaseUpdateInfo {
     pub latest_version: String,
     pub download_url: String,
+    pub asset_name: Option<String>,
+    pub asset_size: Option<u64>,
     pub release_url: String,
     pub release_notes: String,
 }
@@ -1711,6 +1714,8 @@ pub enum UpdateCheckState {
     Checking,
     UpToDate,
     Available(ReleaseUpdateInfo),
+    Downloading { version: String, progress_pct: u8 },
+    Downloaded { version: String, file_path: PathBuf },
     Error(String),
 }
 
@@ -1763,10 +1768,64 @@ impl UpdateChecker {
         }
     }
 
+    pub fn download_update(&self) -> Result<bool, String> {
+        let info = match self.state() {
+            UpdateCheckState::Available(info) => info,
+            _ => return Ok(false),
+        };
+        let Some(asset_name) = info.asset_name.clone() else {
+            if !open_url_in_default_browser(&info.release_url) {
+                return Err("Sürüm sayfası tarayıcıda açılamadı".to_string());
+            }
+            return Ok(false);
+        };
+
+        {
+            let mut guard = self.inner.lock().unwrap();
+            guard.state = UpdateCheckState::Downloading {
+                version: info.latest_version.clone(),
+                progress_pct: 0,
+            };
+        }
+
+        let inner = self.inner.clone();
+        thread::spawn(move || {
+            let result = download_release_asset(&info, &asset_name, &inner);
+            let mut guard = inner.lock().unwrap();
+            guard.state = match result {
+                Ok(file_path) => UpdateCheckState::Downloaded {
+                    version: info.latest_version,
+                    file_path,
+                },
+                Err(error) => {
+                    let message = if open_url_in_default_browser(&info.release_url) {
+                        format!("İndirme başarısız: {error}")
+                    } else {
+                        format!("İndirme başarısız: {error}; sürüm sayfası açılamadı")
+                    };
+                    UpdateCheckState::Error(message)
+                }
+            };
+        });
+        Ok(true)
+    }
+
+    pub fn open_downloaded_file(&self) -> bool {
+        match self.state() {
+            UpdateCheckState::Downloaded { file_path, .. } => {
+                open_url_in_default_browser(&file_path.to_string_lossy())
+            }
+            _ => false,
+        }
+    }
+
     pub fn check_in_background(&self, delay: Duration) {
         {
             let mut guard = self.inner.lock().unwrap();
-            if matches!(guard.state, UpdateCheckState::Checking) {
+            if matches!(
+                guard.state,
+                UpdateCheckState::Checking | UpdateCheckState::Downloading { .. }
+            ) {
                 return;
             }
             guard.state = UpdateCheckState::Checking;
@@ -1785,14 +1844,6 @@ impl UpdateChecker {
 
     pub fn check_now(&self) {
         self.check_in_background(Duration::ZERO);
-    }
-
-    pub fn open_update_download(&self) -> bool {
-        let target_url = match &self.inner.lock().unwrap().state {
-            UpdateCheckState::Available(info) => info.download_url.clone(),
-            _ => GITHUB_RELEASES_PAGE.to_string(),
-        };
-        open_url_in_default_browser(&target_url)
     }
 
     fn fetch_latest_release(&self) -> UpdateCheckState {
@@ -1847,46 +1898,165 @@ impl UpdateChecker {
             .trim()
             .to_string();
 
-        let download_url =
-            select_windows_installer_asset(&json).unwrap_or_else(|| release_url.clone());
+        let asset = select_platform_installer_asset(&json);
+        let download_url = asset
+            .as_ref()
+            .map(|(url, _, _)| url.clone())
+            .unwrap_or_else(|| release_url.clone());
 
         UpdateCheckState::Available(ReleaseUpdateInfo {
             latest_version: tag_name.trim_start_matches(['v', 'V']).to_string(),
             download_url,
+            asset_name: asset.as_ref().map(|(_, name, _)| name.clone()),
+            asset_size: asset.and_then(|(_, _, size)| size),
             release_url,
             release_notes,
         })
     }
 }
 
-fn select_windows_installer_asset(json: &serde_json::Value) -> Option<String> {
+fn select_platform_installer_asset(
+    json: &serde_json::Value,
+) -> Option<(String, String, Option<u64>)> {
     let assets = json.get("assets")?.as_array()?;
-    let mut fallback_exe: Option<String> = None;
+    let candidates = platform_asset_priorities();
 
-    for asset in assets {
-        let name = asset
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let url = asset
-            .get("browser_download_url")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-
-        if url.is_empty() || !name.ends_with(".exe") {
-            continue;
-        }
-
-        if name.contains("setup") || name.contains("installer") {
-            return Some(url.to_string());
-        }
-        if fallback_exe.is_none() {
-            fallback_exe = Some(url.to_string());
+    for matches in candidates {
+        for asset in assets {
+            let name = asset
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let url = asset
+                .get("browser_download_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            if !url.is_empty() && matches(&name.to_ascii_lowercase()) {
+                return Some((
+                    url.to_string(),
+                    name.to_string(),
+                    asset.get("size").and_then(|v| v.as_u64()),
+                ));
+            }
         }
     }
 
-    fallback_exe
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn platform_asset_priorities() -> Vec<Box<dyn Fn(&str) -> bool>> {
+    vec![
+        Box::new(|name| name.ends_with(".appimage")),
+        Box::new(|name| name.ends_with(".deb")),
+        Box::new(|name| name.ends_with(".tar.gz")),
+        Box::new(|name| name.contains("linux")),
+    ]
+}
+
+#[cfg(windows)]
+fn platform_asset_priorities() -> Vec<Box<dyn Fn(&str) -> bool>> {
+    vec![
+        Box::new(|name| {
+            name.ends_with(".exe") && (name.contains("setup") || name.contains("installer"))
+        }),
+        Box::new(|name| name.ends_with(".exe")),
+        Box::new(|name| name.ends_with(".zip")),
+    ]
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn platform_asset_priorities() -> Vec<Box<dyn Fn(&str) -> bool>> {
+    Vec::new()
+}
+
+fn download_release_asset(
+    info: &ReleaseUpdateInfo,
+    asset_name: &str,
+    inner: &Arc<Mutex<UpdateCheckerInner>>,
+) -> Result<PathBuf, String> {
+    use std::io::Read;
+
+    let download_dir = dirs::download_dir().ok_or("İndirilenler klasörü bulunamadı")?;
+    std::fs::create_dir_all(&download_dir).map_err(|error| error.to_string())?;
+    let safe_name = Path::new(asset_name)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .ok_or("Asset dosya adı geçersiz")?;
+    let base_name = format!("Nocturne-v{}-{safe_name}", info.latest_version);
+    let mut file_path = download_dir.join(&base_name);
+    let mut suffix = 1u32;
+    while file_path.exists() {
+        file_path = download_dir.join(format!(
+            "Nocturne-v{}-{suffix}-{safe_name}",
+            info.latest_version
+        ));
+        suffix += 1;
+    }
+    let temp_path = download_dir.join(format!(
+        ".Nocturne-v{}-{safe_name}.part",
+        info.latest_version
+    ));
+    struct PartialDownload(PathBuf);
+    impl Drop for PartialDownload {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let partial = PartialDownload(temp_path);
+    let client = reqwest::blocking::Client::builder()
+        .user_agent("Nocturne-Updater")
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(600))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let mut response = client
+        .get(&info.download_url)
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .map_err(|error| error.to_string())?;
+    let content_length = response.content_length().or(info.asset_size);
+    let mut file = std::fs::File::create(&partial.0).map_err(|error| error.to_string())?;
+    let mut downloaded = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+
+    loop {
+        let bytes_read = response
+            .read(&mut buffer)
+            .map_err(|error| error.to_string())?;
+        if bytes_read == 0 {
+            break;
+        }
+        file.write_all(&buffer[..bytes_read])
+            .map_err(|error| error.to_string())?;
+        downloaded += bytes_read as u64;
+        if let Some(total) = content_length.filter(|total| *total > 0) {
+            let progress_pct = ((downloaded.saturating_mul(100) / total).min(99)) as u8;
+            inner.lock().unwrap().state = UpdateCheckState::Downloading {
+                version: info.latest_version.clone(),
+                progress_pct,
+            };
+        }
+    }
+    file.sync_all().map_err(|error| error.to_string())?;
+    drop(file);
+    std::fs::rename(&partial.0, &file_path).map_err(|error| error.to_string())?;
+
+    #[cfg(target_os = "linux")]
+    if safe_name.to_ascii_lowercase().ends_with(".appimage")
+        || safe_name.to_ascii_lowercase().ends_with(".bin")
+        || !safe_name.contains('.')
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&file_path)
+            .map_err(|error| error.to_string())?
+            .permissions();
+        permissions.set_mode(permissions.mode() | 0o111);
+        std::fs::set_permissions(&file_path, permissions).map_err(|error| error.to_string())?;
+    }
+
+    Ok(file_path)
 }
 
 fn parse_semver_tuple(raw: &str) -> (u64, u64, u64) {
@@ -1906,4 +2076,89 @@ fn parse_semver_tuple(raw: &str) -> (u64, u64, u64) {
 
 fn is_version_newer(candidate: &str, current: &str) -> bool {
     parse_semver_tuple(candidate) > parse_semver_tuple(current)
+}
+
+#[cfg(test)]
+mod updater_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn selects_highest_priority_platform_asset_and_size() {
+        let release = json!({
+            "assets": [
+                {"name": "Nocturne.zip", "browser_download_url": "https://example.test/nocturne.zip", "size": 20},
+                {"name": "Nocturne.deb", "browser_download_url": "https://example.test/nocturne.deb", "size": 30},
+                {"name": "Nocturne-Setup.exe", "browser_download_url": "https://example.test/setup.exe", "size": 40},
+                {"name": "Nocturne.AppImage", "browser_download_url": "https://example.test/nocturne.AppImage", "size": 50},
+                {"name": "nocturne-linux.tar.gz", "browser_download_url": "https://example.test/nocturne.tar.gz", "size": 60}
+            ]
+        });
+
+        let selected = select_platform_installer_asset(&release);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            selected,
+            Some((
+                "https://example.test/nocturne.AppImage".to_string(),
+                "Nocturne.AppImage".to_string(),
+                Some(50)
+            ))
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            selected,
+            Some((
+                "https://example.test/setup.exe".to_string(),
+                "Nocturne-Setup.exe".to_string(),
+                Some(40)
+            ))
+        );
+        #[cfg(not(any(target_os = "linux", windows)))]
+        assert_eq!(selected, None);
+    }
+
+    #[test]
+    fn returns_no_asset_when_release_has_no_platform_match() {
+        let release = json!({
+            "assets": [
+                {"name": "checksums.txt", "browser_download_url": "https://example.test/checksums.txt", "size": 12}
+            ]
+        });
+        assert_eq!(select_platform_installer_asset(&release), None);
+    }
+
+    #[test]
+    fn selects_next_platform_priority_when_preferred_asset_is_absent() {
+        let release = json!({
+            "assets": [
+                {"name": "nocturne-linux.tar.gz", "browser_download_url": "https://example.test/nocturne.tar.gz", "size": 20},
+                {"name": "nocturne.deb", "browser_download_url": "https://example.test/nocturne.deb", "size": 30},
+                {"name": "nocturne.exe", "browser_download_url": "https://example.test/nocturne.exe", "size": 40},
+                {"name": "nocturne.zip", "browser_download_url": "https://example.test/nocturne.zip", "size": 50}
+            ]
+        });
+
+        let selected = select_platform_installer_asset(&release);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            selected,
+            Some((
+                "https://example.test/nocturne.deb".to_string(),
+                "nocturne.deb".to_string(),
+                Some(30)
+            ))
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            selected,
+            Some((
+                "https://example.test/nocturne.exe".to_string(),
+                "nocturne.exe".to_string(),
+                Some(40)
+            ))
+        );
+        #[cfg(not(any(target_os = "linux", windows)))]
+        assert_eq!(selected, None);
+    }
 }

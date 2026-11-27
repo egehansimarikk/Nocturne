@@ -1,71 +1,95 @@
 [package]
 name = "nocturne"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
-authors = ["Egehan Şımarık <egehansimarikk>"]
-description = "Native Deezer Desktop Client built with Rust & GPUI featuring WASAPI Exclusive & 10-Band EQ"
+authors = ["Egehan Şımarık"]
+description = "Native Deezer Desktop Client built with Rust & GPUI featuring WASAPI/PipeWire & 10-Band EQ"
 license-file = "LICENSE"
 publish = false
 
 [dependencies]
+
 # GPUI
+
 gpui = { git = "https://github.com/sonorahq/gpui", rev = "439295d5c1e21682a704b93a6ade6a7d5a585ccd" }
 gpui_platform = { git = "https://github.com/sonorahq/gpui", rev = "439295d5c1e21682a704b93a6ade6a7d5a585ccd", features = [
-    "font-kit",
+"font-kit",
+"wayland",
+"x11",
 ] }
 
-# Native WebView2 COM (Widevine + PlayReady DRM desteği)
-webview2-com = "0.39"
-widestring = "1.2"
-
 # Ağ, Görsel & Serileştirme
+
 anyhow = "1.0"
+chrono = "0.4"
 dirs = "6.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 reqwest = { version = "0.13", default-features = false, features = [
-    "blocking",
-    "form",
-    "json",
-    "rustls",
+"blocking",
+"json",
+"rustls",
 ] }
 image = { version = "0.25", default-features = false, features = [
-    "jpeg",
-    "png",
-    "webp",
+"jpeg",
+"png",
+"webp",
 ] }
 
-# Ses Motoru & DSP
-wasapi = "0.16"
+# Ortak DSP Motoru
+
 biquad = "0.4"
 
+# WINDOWS ÖZEL
+
 [target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+widestring = "1.2"
+wasapi = "0.16"
 windows = { version = "0.62", features = [
-    "Foundation",
-    "Media",
-    "Media_Playback",
-    "Storage_Streams",
-    "Win32_Foundation",
-    "Win32_Graphics_Dwm",
-    "Win32_Graphics_Gdi",
-    "Win32_Globalization",
-    "Win32_Media_Audio",
-    "Win32_Security",
-    "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Registry",
-    "Win32_System_Threading",
-    "Win32_System_Variant",
-    "Win32_System_WinRT",
-    "Win32_UI_Controls",
-    "Win32_UI_Shell",
-    "Win32_UI_Shell_PropertiesSystem",
-    "Win32_UI_WindowsAndMessaging",
+"Foundation",
+"Media",
+"Media_Playback",
+"Storage_Streams",
+"Win32_Foundation",
+"Win32_Graphics_Dwm",
+"Win32_Graphics_Gdi",
+"Win32_Globalization",
+"Win32_Media_Audio",
+"Win32_Security",
+"Win32_System_Com",
+"Win32_System_Com_StructuredStorage",
+"Win32_System_LibraryLoader",
+"Win32_System_Registry",
+"Win32_System_Threading",
+"Win32_System_Variant",
+"Win32_System_WinRT",
+"Win32_UI_Controls",
+"Win32_UI_Shell",
+"Win32_UI_Shell_PropertiesSystem",
+"Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
+
+# LINUX ÖZEL
+
+[target.'cfg(target_os = "linux")'.dependencies]
+raw-window-handle = "0.6"
+x11rb = "0.13"
+zbus = "5"
+cpal = "0.15"
+gtk = "0.18"
+webkit2gtk = { version = "2.0.1", features = ["v2_22"] }
+java_script_core = { package = "javascriptcore-rs", version = "=1.1" }
+soup = { package = "soup3", version = "0.5" }
+symphonia = { version = "0.5", default-features = false, features = ["flac", "mp3", "pcm"] }
+blowfish = "0.9"
+cbc = "0.1"
+md-5 = "0.10"
+
+# DERLEME PROFİLLERİ
 
 [profile.dev]
 split-debuginfo = "unpacked"

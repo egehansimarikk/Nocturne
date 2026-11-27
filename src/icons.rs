@@ -25,10 +25,14 @@ impl AssetSource for NocturneAssets {
                 "chevron-left.svg",
                 "chevron-right.svg",
                 "circle-user-round.svg",
+                "discord.svg",
                 "disc-3.svg",
+                "download.svg",
+                "github-update.svg",
                 "headphones.svg",
                 "heart-filled.svg",
                 "heart.svg",
+                "home.svg",
                 "list-music.svg",
                 "list-plus.svg",
                 "log-out.svg",
@@ -39,6 +43,7 @@ impl AssetSource for NocturneAssets {
                 "play-filled.svg",
                 "play.svg",
                 "plus.svg",
+                "radio.svg",
                 "refresh-cw.svg",
                 "repeat-one.svg",
                 "repeat.svg",
@@ -55,6 +60,8 @@ impl AssetSource for NocturneAssets {
                 "volume-2.svg",
                 "volume-x.svg",
                 "x.svg",
+                "orbit.svg",
+                "languages.svg",
             ]
         ))
     }
@@ -64,10 +71,14 @@ impl AssetSource for NocturneAssets {
             "icons/lucide/chevron-left.svg",
             "icons/lucide/chevron-right.svg",
             "icons/lucide/circle-user-round.svg",
+            "icons/lucide/discord.svg",
             "icons/lucide/disc-3.svg",
+            "icons/lucide/download.svg",
+            "icons/lucide/github-update.svg",
             "icons/lucide/headphones.svg",
             "icons/lucide/heart-filled.svg",
             "icons/lucide/heart.svg",
+            "icons/lucide/home.svg",
             "icons/lucide/list-music.svg",
             "icons/lucide/list-plus.svg",
             "icons/lucide/log-out.svg",
@@ -78,6 +89,7 @@ impl AssetSource for NocturneAssets {
             "icons/lucide/play-filled.svg",
             "icons/lucide/play.svg",
             "icons/lucide/plus.svg",
+            "icons/lucide/radio.svg",
             "icons/lucide/refresh-cw.svg",
             "icons/lucide/repeat-one.svg",
             "icons/lucide/repeat.svg",
@@ -94,6 +106,8 @@ impl AssetSource for NocturneAssets {
             "icons/lucide/volume-2.svg",
             "icons/lucide/volume-x.svg",
             "icons/lucide/x.svg",
+            "icons/lucide/orbit.svg",
+            "icons/lucide/languages.svg",
         ];
 
         Ok(all
@@ -105,8 +119,52 @@ impl AssetSource for NocturneAssets {
 }
 
 pub fn lucide_icon(name: &'static str, size_px: f32, color: Rgba) -> Svg {
+    let path = match name {
+        "chevron-left" => SharedString::new_static("icons/lucide/chevron-left.svg"),
+        "chevron-right" => SharedString::new_static("icons/lucide/chevron-right.svg"),
+        "circle-user-round" => SharedString::new_static("icons/lucide/circle-user-round.svg"),
+        "discord" => SharedString::new_static("icons/lucide/discord.svg"),
+        "disc-3" => SharedString::new_static("icons/lucide/disc-3.svg"),
+        "download" => SharedString::new_static("icons/lucide/download.svg"),
+        "github-update" => SharedString::new_static("icons/lucide/github-update.svg"),
+        "headphones" => SharedString::new_static("icons/lucide/headphones.svg"),
+        "heart-filled" => SharedString::new_static("icons/lucide/heart-filled.svg"),
+        "heart" => SharedString::new_static("icons/lucide/heart.svg"),
+        "home" => SharedString::new_static("icons/lucide/home.svg"),
+        "list-music" => SharedString::new_static("icons/lucide/list-music.svg"),
+        "list-plus" => SharedString::new_static("icons/lucide/list-plus.svg"),
+        "log-out" => SharedString::new_static("icons/lucide/log-out.svg"),
+        "minus" => SharedString::new_static("icons/lucide/minus.svg"),
+        "music" => SharedString::new_static("icons/lucide/music.svg"),
+        "palette" => SharedString::new_static("icons/lucide/palette.svg"),
+        "pause-filled" => SharedString::new_static("icons/lucide/pause-filled.svg"),
+        "play-filled" => SharedString::new_static("icons/lucide/play-filled.svg"),
+        "play" => SharedString::new_static("icons/lucide/play.svg"),
+        "plus" => SharedString::new_static("icons/lucide/plus.svg"),
+        "radio" => SharedString::new_static("icons/lucide/radio.svg"),
+        "refresh-cw" => SharedString::new_static("icons/lucide/refresh-cw.svg"),
+        "repeat-one" => SharedString::new_static("icons/lucide/repeat-one.svg"),
+        "repeat" => SharedString::new_static("icons/lucide/repeat.svg"),
+        "search" => SharedString::new_static("icons/lucide/search.svg"),
+        "settings" => SharedString::new_static("icons/lucide/settings.svg"),
+        "share-2" => SharedString::new_static("icons/lucide/share-2.svg"),
+        "shuffle" => SharedString::new_static("icons/lucide/shuffle.svg"),
+        "skip-back" => SharedString::new_static("icons/lucide/skip-back.svg"),
+        "skip-forward" => SharedString::new_static("icons/lucide/skip-forward.svg"),
+        "sliders-horizontal" => SharedString::new_static("icons/lucide/sliders-horizontal.svg"),
+        "speaker" => SharedString::new_static("icons/lucide/speaker.svg"),
+        "trash-2" => SharedString::new_static("icons/lucide/trash-2.svg"),
+        "volume-1" => SharedString::new_static("icons/lucide/volume-1.svg"),
+        "volume-2" => SharedString::new_static("icons/lucide/volume-2.svg"),
+        "volume-x" => SharedString::new_static("icons/lucide/volume-x.svg"),
+        "orbit" => SharedString::new_static("icons/lucide/orbit.svg"),
+        "languages" => SharedString::new_static("icons/lucide/languages.svg"),
+        "x" => SharedString::new_static("icons/lucide/x.svg"),
+        _ => SharedString::new(format!("icons/lucide/{name}.svg")),
+    };
+
     svg()
-        .path(format!("icons/lucide/{name}.svg"))
+        .path(path)
         .size(gpui::px(size_px))
         .text_color(color)
         .flex_shrink_0()

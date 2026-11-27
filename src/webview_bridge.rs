@@ -44,6 +44,7 @@ pub enum AudioQuality {
     Superior,
     #[default]
     HiFi,
+    Master,
 }
 
 impl AudioQuality {
@@ -54,22 +55,34 @@ impl AudioQuality {
             Self::Standard => "standard",
             Self::Superior => "superior",
             Self::HiFi => "hifi",
+            Self::Master => "hifi",
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
             Self::Standard => "Standart",
-            Self::Superior => "Üstün",
-            Self::HiFi => "Yüksek Doğruluk",
+            Self::Superior => "Yüksek Kalite",
+            Self::HiFi => "Hi-Fi (Kayıpsız)",
+            Self::Master => "Master / Hi-Res Çıkış",
         }
     }
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Self::Standard => "128 kb/s",
-            Self::Superior => "320 kb/s",
-            Self::HiFi => "24-bit/192 kHz'e kadar",
+            Self::Standard => "MP3 128 kbps • Düşük bant genişliği ve veri kullanımı",
+            Self::Superior => "MP3 320 kbps • Yüksek bit hızlı sıkıştırılmış stereo",
+            Self::HiFi => "FLAC 16-bit / 44.1 kHz • CD kalitesi, yaklaşık 1411 kbps",
+            Self::Master => "FLAC kaynak • Yerel 24-bit / 192 kHz'e (veya DAC sınırına) upsampling",
+        }
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Standard => "MP3 • 128 kbps",
+            Self::Superior => "MP3 • 320 kbps",
+            Self::HiFi => "FLAC • 16-bit / 44.1 kHz",
+            Self::Master => "FLAC • 24-bit / 192 kHz çıkış",
         }
     }
 }
@@ -126,6 +139,7 @@ pub enum EngineEvent {
     },
     TrackEnded,
     Ready,
+    LoginWindowClosed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -1,24 +1,45 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(target_os = "linux")]
+mod linux_icon;
+mod spatial_audio;
+
+#[cfg(windows)]
 mod audio_engine;
+#[cfg(target_os = "linux")]
+#[path = "audio_engine_linux.rs"]
+mod audio_engine;
+#[cfg(target_os = "linux")]
+mod linux_auth_window;
+#[cfg(target_os = "linux")]
+mod mpris_linux;
+
 mod i18n;
 mod icons;
 mod integrations;
 mod lyrics;
 mod settings_modal;
 mod theme;
+
+#[cfg(windows)]
+mod webview_bridge;
+#[cfg(target_os = "linux")]
+#[path = "webview_bridge_linux.rs"]
 mod webview_bridge;
 
 use audio_engine::{AudioDiagnostics, AudioEngine, AudioOutputDevice, OutputShareMode};
+#[cfg(target_os = "linux")]
+use audio_engine::{LinuxBitDepth, LinuxSampleRate};
+use chrono::Timelike;
 use gpui::{
     App, Bounds, Context, ElementId, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, NavigationDirection, ParentElement,
-    Pixels, Render, Rgba, SharedString, Styled, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, div, img, point, prelude::*, px, rgb, rgba, size,
+    Pixels, Render, Rgba, SharedString, Styled, TitlebarOptions, UniformListScrollHandle, Window,
+    WindowBounds, WindowOptions, div, img, point, prelude::*, px, rgb, rgba, size, uniform_list,
 };
 use i18n::{LanguageSetting, text};
 use icons::{NocturneAssets, lucide_icon};
-use integrations::{DiscordRpcManager, LastFmManager, UpdateChecker};
+use integrations::{DiscordRpcManager, LastFmManager, UpdateCheckState, UpdateChecker};
 use lyrics::{LyricsManager, LyricsState, LyricsTranslationSnapshot, active_line_index};
 use serde::{Deserialize, Serialize};
 use settings_modal::SettingsTab;
@@ -76,6 +97,12 @@ struct AppConfig {
     exclusive_mode: bool,
     #[serde(default)]
     selected_device_id: Option<String>,
+    #[cfg(target_os = "linux")]
+    #[serde(default)]
+    linux_sample_rate: LinuxSampleRate,
+    #[cfg(target_os = "linux")]
+    #[serde(default)]
+    linux_bit_depth: LinuxBitDepth,
     #[serde(default)]
     theme: ThemeId,
     eq_enabled: bool,
@@ -83,6 +110,10 @@ struct AppConfig {
     eq_bands: [f32; 10],
     #[serde(default)]
     eq_preamp_db: f32,
+    #[serde(default)]
+    spatial_enabled: bool,
+    #[serde(default)]
+    spatial_mode: crate::spatial_audio::SpatialMode,
     #[serde(default)]
     language: LanguageSetting,
     #[serde(default)]
@@ -111,11 +142,17 @@ impl Default for AppConfig {
             volume: 1.0,
             exclusive_mode: false,
             selected_device_id: None,
+            #[cfg(target_os = "linux")]
+            linux_sample_rate: LinuxSampleRate::Auto,
+            #[cfg(target_os = "linux")]
+            linux_bit_depth: LinuxBitDepth::Auto,
             theme: ThemeId::Obsidian,
             eq_enabled: true,
             eq_preset_name: "Harman Over-Ear".to_string(),
             eq_bands: [3.2, 2.5, 0.8, -0.5, 0.0, 0.5, 1.5, 2.2, 1.8, 1.0],
             eq_preamp_db: 0.0,
+            spatial_enabled: false,
+            spatial_mode: crate::spatial_audio::SpatialMode::default(),
             language: LanguageSetting::System,
             audio_quality: AudioQuality::HiFi,
             normalize_volume: false,
@@ -168,6 +205,7 @@ const SEARCH_HISTORY_LIMIT: usize = 8;
 const NAV_HISTORY_LIMIT: usize = 30;
 const PLAYLIST_VERIFY_TIMEOUT: Duration = Duration::from_secs(16);
 const VOLUME_SLIDER_WIDTH: f32 = 92.0;
+const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 
 fn data_dir() -> PathBuf {
     let dir = dirs::data_local_dir()
@@ -180,6 +218,42 @@ fn data_dir() -> PathBuf {
 fn clamp_preamp_db(value: f32) -> f32 {
     let stepped = (value / EQ_PREAMP_STEP).round() * EQ_PREAMP_STEP;
     stepped.clamp(EQ_PREAMP_MIN, EQ_PREAMP_MAX)
+}
+
+/// Gösterilecek parça süresi. `engine_is_exact` değilse kuyruk bilgisi önceliklidir.
+fn track_duration(engine: f64, queued: Option<f64>, engine_is_exact: bool) -> f64 {
+    match queued.filter(|duration| *duration > 0.0) {
+        Some(queued) if !engine_is_exact || engine <= 0.0 => queued,
+        _ => engine,
+    }
+}
+
+fn playback_time_visible_changed(previous: f64, next: f64) -> bool {
+    (previous - next).abs() >= 0.15 || previous.floor() != next.floor()
+}
+
+#[cfg(test)]
+mod playback_time_tests {
+    use super::playback_time_visible_changed;
+
+    #[test]
+    fn exact_engine_duration_overrides_the_queued_duration() {
+        use super::track_duration;
+        // FALLBACK parça kuyruktakinden uzun ya da kısa olabilir.
+        assert_eq!(track_duration(251.4, Some(240.0), true), 251.4);
+        assert_eq!(track_duration(188.0, Some(240.0), true), 188.0);
+        assert_eq!(track_duration(0.0, Some(240.0), true), 240.0);
+        assert_eq!(track_duration(251.4, Some(240.0), false), 240.0);
+        assert_eq!(track_duration(251.4, Some(0.0), false), 251.4);
+        assert_eq!(track_duration(251.4, None, false), 251.4);
+    }
+
+    #[test]
+    fn playback_time_only_marks_visible_changes_dirty() {
+        assert!(!playback_time_visible_changed(12.1, 12.2));
+        assert!(playback_time_visible_changed(12.1, 12.26));
+        assert!(playback_time_visible_changed(12.99, 13.01));
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -322,13 +396,14 @@ impl ThumbLoader {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        guard.push_back(url);
+        guard.push_front(url);
         cvar.notify_one();
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BrowseRoute {
+    Home,
     Search { query: String },
     Category { query: String, label: String },
     LovedTracks,
@@ -445,11 +520,31 @@ pub struct DeezerAlbumInfo {
     pub title: String,
     #[serde(default)]
     pub cover_medium: String,
+    #[serde(default)]
+    pub cover_small: String,
+    #[serde(default)]
+    pub cover: String,
+}
+
+impl DeezerAlbumInfo {
+    pub fn best_cover_url(&self) -> &str {
+        if !self.cover_medium.is_empty() {
+            &self.cover_medium
+        } else if !self.cover_small.is_empty() {
+            &self.cover_small
+        } else {
+            &self.cover
+        }
+    }
 }
 
 pub enum BgTaskResult {
     SearchResults(Vec<DeezerTrackItem>),
     SearchPage(Vec<DeezerTrackItem>, Option<String>),
+    HomeTracks(Vec<DeezerTrackItem>),
+    HomePlaylistTracks(u64, Vec<DeezerTrackItem>),
+    HomeGenreTracks(String, Vec<DeezerTrackItem>),
+    HomeLovedTracks(Vec<DeezerTrackItem>),
     LovedTrackIds(Vec<u64>),
     ArtworkCached(String, PathBuf, Option<u32>),
     ThumbCached(String, PathBuf),
@@ -461,15 +556,21 @@ pub struct NocturneApp {
     last_window_bounds: Option<Bounds<Pixels>>,
     last_window_maximized: bool,
     pub engine: DeezerEngine,
-    pub audio: AudioEngine,
+    pub audio: Arc<AudioEngine>,
     pub discord_rpc: DiscordRpcManager,
     pub lastfm: LastFmManager,
     pub lyrics: LyricsManager,
     pub updater: UpdateChecker,
     pub lyrics_scroll_handle: gpui::ScrollHandle,
-    pub track_list_scroll_handle: gpui::ScrollHandle,
+    home_scroll_handle: gpui::ScrollHandle,
+    pub track_list_scroll_handle: UniformListScrollHandle,
+    pub track_list_scrollbar_dragging: bool,
+    pub scrollbar_drag_start_y: f32,
+    pub queue_list_scroll_handle: UniformListScrollHandle,
+    pub playlist_picker_scroll_handle: UniformListScrollHandle,
     pub last_scrolled_lyric_idx: Option<usize>,
     pub state: PlaybackState,
+    last_notified_current_time: f64,
     pub bg_tx: Sender<BgTaskResult>,
     pub bg_rx: Receiver<BgTaskResult>,
 
@@ -485,6 +586,11 @@ pub struct NocturneApp {
     pub next_page_url: Option<String>,
     pub loading_more: bool,
     pub tracks: Vec<DeezerTrackItem>,
+    home_tracks: Vec<DeezerTrackItem>,
+    home_tracks_loading: bool,
+    autoplay_after_home_fetch: bool,
+    autoplay_next_load: bool,
+    autoplay_tracks_loaded: bool,
     pub user_playlists: Vec<UserPlaylist>,
     pub deezer_user_id: Option<u64>,
     pub selected_playlist_id: Option<u64>,
@@ -507,7 +613,7 @@ pub struct NocturneApp {
 
     // Satır Kapak Önbelleği
     thumb_loader: ThumbLoader,
-    pub thumb_cache: HashMap<String, PathBuf>,
+    pub thumb_cache: HashMap<String, Arc<Path>>,
     thumb_requested: HashSet<String>,
 
     // Akıllı Sıra (Queue) & Otomatik Geçiş & Şarkı Sözleri
@@ -524,6 +630,7 @@ pub struct NocturneApp {
     pub startup_refresh_at: Option<Instant>,
     pub startup_refresh_stage: u8,
     pub pending_eq_reapply_until: Option<Instant>,
+    pending_eq_reapply_last: Option<Instant>,
 
     // Görsel & Ses Durumu
     pub cached_artwork_url: String,
@@ -539,6 +646,10 @@ pub struct NocturneApp {
     pub language: LanguageSetting,
     pub output_devices: Vec<AudioOutputDevice>,
     pub selected_device_id: Option<String>,
+    #[cfg(target_os = "linux")]
+    pub linux_sample_rate: LinuxSampleRate,
+    #[cfg(target_os = "linux")]
+    pub linux_bit_depth: LinuxBitDepth,
     pub share_mode: OutputShareMode,
     pub audio_diag: AudioDiagnostics,
     pub audio_quality: AudioQuality,
@@ -551,6 +662,12 @@ pub struct NocturneApp {
     pub eq_preset_input: String,
     pub preset_name_focused: bool,
     pub login_window_open: bool,
+    engine_ready: bool,
+    config_save_deadline: Option<Instant>,
+    lyrics_revision: u64,
+    updater_state: UpdateCheckState,
+    #[cfg(target_os = "linux")]
+    audio_diag_revision: u64,
 }
 
 impl NocturneApp {
@@ -560,44 +677,87 @@ impl NocturneApp {
         initial_window_maximized: bool,
     ) -> Self {
         let cfg = AppConfig::load();
-        let initial_mode = OutputShareMode::Shared;
         let init_preamp = clamp_preamp_db(cfg.eq_preamp_db);
         let init_vol = cfg.volume.clamp(0.0, 1.0);
 
-        // Başlangıç EQ kazançları, ses seviyesi ve akış kalitesi WebView2 doğar doğmaz enjeksiyon betiğine gömülür.
-        let engine = DeezerEngine::spawn_with_eq(
-            cfg.eq_enabled,
-            cfg.eq_bands,
-            init_preamp,
-            initial_mode == OutputShareMode::Shared,
-            init_vol,
-            cfg.audio_quality,
-            cfg.normalize_volume,
-        );
-        let audio = AudioEngine::start(
-            initial_mode,
-            cfg.eq_enabled,
-            cfg.eq_bands,
-            init_preamp,
-            cfg.selected_device_id.clone(),
-        );
+        #[cfg(windows)]
+        let initial_mode = OutputShareMode::Shared;
+        #[cfg(target_os = "linux")]
+        let initial_mode = if cfg.exclusive_mode {
+            OutputShareMode::Exclusive
+        } else {
+            OutputShareMode::Shared
+        };
+
+        #[cfg(windows)]
+        let (engine, audio) = {
+            let engine = DeezerEngine::spawn_with_eq(
+                cfg.eq_enabled,
+                cfg.eq_bands,
+                init_preamp,
+                initial_mode == OutputShareMode::Shared,
+                init_vol,
+                cfg.audio_quality,
+                cfg.normalize_volume,
+            );
+            let audio = Arc::new(AudioEngine::start(
+                initial_mode,
+                cfg.eq_enabled,
+                cfg.eq_bands,
+                init_preamp,
+                cfg.selected_device_id.clone(),
+            ));
+            audio.set_spatial(cfg.spatial_enabled, cfg.spatial_mode);
+            (engine, audio)
+        };
+
+        #[cfg(target_os = "linux")]
+        let (initial_sample_rate, initial_bit_depth) = if cfg.audio_quality == AudioQuality::Master
+            && cfg.linux_sample_rate == LinuxSampleRate::Auto
+            && cfg.linux_bit_depth == LinuxBitDepth::Auto
+        {
+            (LinuxSampleRate::Hz192000, LinuxBitDepth::Bit24)
+        } else {
+            (cfg.linux_sample_rate, cfg.linux_bit_depth)
+        };
+
+        #[cfg(target_os = "linux")]
+        let (engine, audio) = {
+            let engine = DeezerEngine::spawn_with_eq(
+                cfg.eq_enabled,
+                cfg.eq_bands,
+                init_preamp,
+                false,
+                init_vol,
+                cfg.audio_quality,
+                cfg.normalize_volume,
+            );
+            let audio = engine.audio_engine();
+            if cfg.selected_device_id.is_some() {
+                audio.set_output_device(cfg.selected_device_id.clone());
+            }
+            audio.set_output_format(initial_sample_rate, initial_bit_depth);
+            audio.set_mode(initial_mode);
+            audio.set_eq(cfg.eq_enabled, cfg.eq_bands, init_preamp);
+            audio.set_spatial(cfg.spatial_enabled, cfg.spatial_mode);
+            (engine, audio)
+        };
+
         let discord_rpc = DiscordRpcManager::new(cfg.discord_rpc_enabled);
         let lastfm = LastFmManager::new();
         lastfm.set_enabled(cfg.lastfm_enabled);
         let lyrics = LyricsManager::new();
         let updater = UpdateChecker::new();
         updater.check_in_background(Duration::from_secs(3));
+        let updater_state = updater.state();
 
         let (bg_tx, bg_rx) = mpsc::channel();
         let thumb_loader = ThumbLoader::new(bg_tx.clone());
 
-        let initial_category = format!("{} • Drift Phonk", text(cfg.language, "Keşfet"));
-        let initial_route = BrowseRoute::Category {
-            query: "Phonk".to_string(),
-            label: initial_category.clone(),
-        };
+        let initial_category = text(cfg.language, "Ana Sayfa");
+        let initial_route = BrowseRoute::Home;
 
-        Self::spawn_search("Phonk", bg_tx.clone());
+        Self::spawn_home_tracks(bg_tx.clone());
         Self::spawn_device_scan(bg_tx.clone());
         thread::spawn(cleanup_artwork_cache);
 
@@ -611,11 +771,13 @@ impl NocturneApp {
                     .await;
 
                 let ok = this.update(cx, |app, cx| {
+                    let mut should_notify = false;
                     app.engine.pump();
 
                     while let Ok(evt) = app.engine.rx.try_recv() {
                         match evt {
                             EngineEvent::State(st) => {
+                                let mut state_changed = false;
                                 let matches_target = if app.target_track_id == 0 {
                                     st.is_playing && !st.title.is_empty()
                                 } else {
@@ -624,6 +786,17 @@ impl NocturneApp {
                                             && app.last_track_advance.elapsed()
                                                 > Duration::from_secs(3))
                                 };
+
+                                // Linux motoru akış çözümlenirken de duraklatma durumunu
+                                // bildirir; düğme basışı hemen yansısın.
+                                #[cfg(target_os = "linux")]
+                                if st.pending_switch
+                                    && app.target_track_id != 0
+                                    && st.track_id == app.target_track_id
+                                {
+                                    state_changed |= app.state.is_playing != st.is_playing;
+                                    app.state.is_playing = st.is_playing;
+                                }
 
                                 if !st.pending_switch && matches_target {
                                     let track_changed =
@@ -637,18 +810,22 @@ impl NocturneApp {
                                     }
 
                                     if st.track_id > 0 {
+                                        state_changed |= app.state.track_id != st.track_id;
                                         app.state.track_id = st.track_id;
                                     }
                                     if !st.title.is_empty() {
+                                        state_changed |= app.state.title != st.title;
                                         app.state.title = st.title;
                                     }
                                     if !st.artist.is_empty() {
+                                        state_changed |= app.state.artist != st.artist;
                                         app.state.artist = st.artist;
                                     }
 
                                     if !st.artwork.is_empty()
                                         && st.artwork != app.cached_artwork_url
                                     {
+                                        state_changed = true;
                                         app.cached_artwork_url = st.artwork.clone();
                                         app.cached_artwork_path = None;
                                         app.cover_ambient_rgb = None;
@@ -659,19 +836,30 @@ impl NocturneApp {
                                     }
 
                                     if st.duration > 0.0 {
-                                        app.state.duration = app
+                                        let queued = app
                                             .queue
                                             .iter()
                                             .find(|track| track.id == st.track_id)
-                                            .map(|track| track.duration as f64)
-                                            .filter(|duration| *duration > 0.0)
-                                            .unwrap_or(st.duration);
+                                            .map(|track| track.duration as f64);
+                                        // Linux motoru süreyi çaldığı akıştan okur;
+                                        // FALLBACK parçanın uzunluğu farklı olabilir.
+                                        let duration = track_duration(
+                                            st.duration,
+                                            queued,
+                                            cfg!(target_os = "linux"),
+                                        );
+                                        state_changed |= app.state.duration != duration;
+                                        app.state.duration = duration;
                                     }
 
                                     let seek_settled =
                                         app.last_seek_at.elapsed() > Duration::from_millis(650);
 
                                     if seek_settled {
+                                        state_changed |= playback_time_visible_changed(
+                                            app.last_notified_current_time,
+                                            st.current_time,
+                                        );
                                         app.state.current_time = st.current_time;
                                     }
 
@@ -686,7 +874,9 @@ impl NocturneApp {
                                         app.audio.notify_playback_started();
                                         app.pending_eq_reapply_until =
                                             Some(Instant::now() + Duration::from_secs(4));
+                                        app.pending_eq_reapply_last = Some(Instant::now());
                                     }
+                                    state_changed |= app.state.is_playing != st.is_playing;
                                     app.state.is_playing = st.is_playing;
 
                                     if !app.state.title.is_empty() && !app.state.artist.is_empty() {
@@ -697,7 +887,6 @@ impl NocturneApp {
                                         );
                                     }
 
-                                    // Discord Rich Presence & Last.fm Scrobbling senkronizasyonu
                                     let active_artwork = if !st.artwork.is_empty() {
                                         st.artwork.as_str()
                                     } else {
@@ -734,14 +923,18 @@ impl NocturneApp {
                                         && app.last_track_advance.elapsed() > Duration::from_secs(2)
                                     {
                                         app.handle_track_ended();
+                                        state_changed = true;
                                     }
                                 }
+                                state_changed |= app.state.volume != st.volume;
                                 app.state.volume = st.volume;
+                                should_notify |= state_changed;
                             }
                             EngineEvent::EqApplied(applied) => {
                                 app.audio.set_web_eq_applied(applied);
                                 if applied {
                                     app.pending_eq_reapply_until = None;
+                                    app.pending_eq_reapply_last = None;
                                 }
                             }
                             EngineEvent::QualityApplied(_) => {}
@@ -749,19 +942,35 @@ impl NocturneApp {
                             EngineEvent::TrackEnded => {
                                 if app.last_track_advance.elapsed() > Duration::from_secs(2) {
                                     app.handle_track_ended();
+                                    should_notify = true;
                                 }
+                            }
+                            #[cfg(target_os = "linux")]
+                            EngineEvent::PreviousTrack => {
+                                app.play_prev();
+                                should_notify = true;
                             }
                             EngineEvent::Playlists(lists) => {
                                 if !lists.is_empty() {
                                     app.user_playlists = lists;
+                                    should_notify = true;
                                 }
                                 app.verify_pending_playlist();
                             }
                             EngineEvent::UserId(uid) => {
                                 if uid > 0 && app.deezer_user_id != Some(uid) {
                                     app.deezer_user_id = Some(uid);
+                                    should_notify = true;
                                     Self::spawn_loved_track_ids(uid, app.bg_tx.clone());
+                                    #[cfg(target_os = "linux")]
+                                    app.engine.refresh_playlists();
                                 }
+                                should_notify |= app.login_window_open;
+                                app.login_window_open = false;
+                            }
+                            EngineEvent::LoginWindowClosed => {
+                                should_notify |= app.login_window_open;
+                                app.login_window_open = false;
                             }
                             EngineEvent::ActionResult {
                                 success,
@@ -770,6 +979,7 @@ impl NocturneApp {
                                 track_id,
                                 playlist_id,
                             } => {
+                                should_notify = true;
                                 if success && kind == "favorite" && track_id > 0 {
                                     app.liked_track_ids.insert(track_id);
                                 } else if success && kind == "unfavorite" && track_id > 0 {
@@ -855,12 +1065,37 @@ impl NocturneApp {
                                 }
                             }
                             EngineEvent::Ready => {
+                                should_notify = true;
+                                app.engine_ready = true;
                                 app.engine.refresh_playlists();
                                 app.sync_eq_live();
                                 app.engine
                                     .set_volume(if app.muted { 0.0 } else { app.volume });
                                 app.engine
                                     .set_audio_quality(app.audio_quality, app.normalize_volume);
+                                if app.autoplay_after_home_fetch && app.autoplay_tracks_loaded {
+                                    if app.start_home_shuffle() {
+                                        app.autoplay_after_home_fetch = false;
+                                        app.autoplay_tracks_loaded = false;
+                                    } else if !app.home_tracks_loading && app.tracks.is_empty() {
+                                        app.autoplay_after_home_fetch = false;
+                                        app.autoplay_tracks_loaded = false;
+                                        app.action_notice = Some((
+                                            text(
+                                                app.language,
+                                                "Öneriler şu anda yüklenemedi.",
+                                            ),
+                                            Instant::now(),
+                                        ));
+                                    }
+                                } else if app.autoplay_next_load
+                                    && app.autoplay_tracks_loaded
+                                    && !app.tracks.is_empty()
+                                {
+                                    app.start_from_current_list(0, false);
+                                    app.autoplay_next_load = false;
+                                    app.autoplay_tracks_loaded = false;
+                                }
                                 app.startup_refresh_stage = 0;
                                 app.startup_refresh_at =
                                     Some(Instant::now() + Duration::from_millis(250));
@@ -871,19 +1106,19 @@ impl NocturneApp {
                     while let Ok(res) = app.bg_rx.try_recv() {
                         match res {
                             BgTaskResult::SearchResults(items) => {
+                                should_notify = true;
                                 if app.loading_loved_tracks {
                                     app.liked_track_ids
                                         .extend(items.iter().map(|track| track.id));
                                     app.loading_loved_tracks = false;
                                 }
-                                app.queue_thumbnails_for(&items);
                                 app.tracks = items;
                                 app.is_searching = false;
                                 app.next_page_url = None;
                                 app.loading_more = false;
                             }
                             BgTaskResult::SearchPage(items, next) => {
-                                app.queue_thumbnails_for(&items);
+                                should_notify = true;
                                 if app.loading_more {
                                     Self::push_unique_tracks(&mut app.tracks, items);
                                 } else {
@@ -894,21 +1129,142 @@ impl NocturneApp {
                                 app.loading_more = false;
                                 app.next_page_url = next;
                             }
+                            BgTaskResult::HomeTracks(items) => {
+                                app.queue_thumbnails_for(&items);
+                                app.home_tracks = items;
+                                app.home_tracks_loading = false;
+                                if app.autoplay_after_home_fetch {
+                                    app.autoplay_tracks_loaded = true;
+                                    if !app.home_tracks.is_empty() && app.engine_ready {
+                                        app.start_home_shuffle();
+                                        app.autoplay_after_home_fetch = false;
+                                        app.autoplay_tracks_loaded = false;
+                                    } else if app.home_tracks.is_empty()
+                                        && !app.user_playlists.is_empty()
+                                    {
+                                        if let Some(playlist) = app.user_playlists.first().cloned() {
+                                            app.open_home_playlist(&playlist, false);
+                                        }
+                                    } else if app.home_tracks.is_empty() {
+                                        app.autoplay_after_home_fetch = false;
+                                        app.autoplay_tracks_loaded = false;
+                                        app.action_notice = Some((
+                                            text(
+                                                app.language,
+                                                "Öneriler şu anda yüklenemedi.",
+                                            ),
+                                            Instant::now(),
+                                        ));
+                                    }
+                                }
+                                should_notify = true;
+                            }
+                            BgTaskResult::HomePlaylistTracks(playlist_id, items) => {
+                                let route_matches = matches!(
+                                    app.nav_history.get(app.nav_cursor),
+                                    Some(BrowseRoute::Playlist { id, .. }) if *id == playlist_id
+                                );
+                                if route_matches {
+                                    app.tracks = items;
+                                    app.is_searching = false;
+                                    app.next_page_url = None;
+                                    app.autoplay_tracks_loaded = true;
+                                    if !app.tracks.is_empty() {
+                                        if app.autoplay_after_home_fetch && app.engine_ready {
+                                            app.start_from_current_list(0, true);
+                                            app.autoplay_after_home_fetch = false;
+                                            app.autoplay_tracks_loaded = false;
+                                        } else if app.autoplay_next_load && app.engine_ready {
+                                            app.start_from_current_list(0, false);
+                                            app.autoplay_next_load = false;
+                                            app.autoplay_tracks_loaded = false;
+                                        }
+                                    } else if app.autoplay_after_home_fetch || app.autoplay_next_load {
+                                        app.autoplay_after_home_fetch = false;
+                                        app.autoplay_next_load = false;
+                                        app.autoplay_tracks_loaded = false;
+                                        app.action_notice = Some((
+                                            text(app.language, "Bu listede çalınacak parça bulunamadı."),
+                                            Instant::now(),
+                                        ));
+                                    }
+                                    should_notify = true;
+                                }
+                            }
+                            BgTaskResult::HomeGenreTracks(query, items) => {
+                                let route_matches = matches!(
+                                    app.nav_history.get(app.nav_cursor),
+                                    Some(BrowseRoute::Category { query: active, .. }) if active == &query
+                                );
+                                if route_matches {
+                                    app.tracks = items;
+                                    app.is_searching = false;
+                                    app.next_page_url = None;
+                                    app.autoplay_tracks_loaded = true;
+                                    if !app.tracks.is_empty() {
+                                        if app.autoplay_next_load && app.engine_ready {
+                                            app.start_from_current_list(0, false);
+                                            app.autoplay_next_load = false;
+                                            app.autoplay_tracks_loaded = false;
+                                        }
+                                    } else if app.autoplay_next_load {
+                                        app.autoplay_next_load = false;
+                                        app.autoplay_tracks_loaded = false;
+                                        app.action_notice = Some((
+                                            text(app.language, "Öneriler şu anda yüklenemedi."),
+                                            Instant::now(),
+                                        ));
+                                    }
+                                    should_notify = true;
+                                }
+                            }
+                            BgTaskResult::HomeLovedTracks(items) => {
+                                let route_matches = matches!(
+                                    app.nav_history.get(app.nav_cursor),
+                                    Some(BrowseRoute::LovedTracks)
+                                );
+                                if route_matches {
+                                    app.tracks = items;
+                                    app.is_searching = false;
+                                    app.loading_loved_tracks = false;
+                                    app.next_page_url = None;
+                                    app.autoplay_tracks_loaded = true;
+                                    if !app.tracks.is_empty() {
+                                        if app.autoplay_next_load && app.engine_ready {
+                                            app.start_from_current_list(0, false);
+                                            app.autoplay_next_load = false;
+                                            app.autoplay_tracks_loaded = false;
+                                        }
+                                    } else if app.autoplay_next_load {
+                                        app.autoplay_next_load = false;
+                                        app.autoplay_tracks_loaded = false;
+                                        app.action_notice = Some((
+                                            text(app.language, "Beğenilen şarkı bulunamadı."),
+                                            Instant::now(),
+                                        ));
+                                    }
+                                    should_notify = true;
+                                }
+                            }
                             BgTaskResult::LovedTrackIds(ids) => {
                                 app.liked_track_ids.extend(ids);
+                                should_notify = true;
                             }
                             BgTaskResult::ArtworkCached(url, path, ambient) => {
-                                app.thumb_cache.insert(url.clone(), path.clone());
+                                app.thumb_cache.insert(url.clone(), Arc::from(path.clone()));
                                 if url == app.cached_artwork_url {
                                     app.cached_artwork_path = Some(path);
                                     app.cover_ambient_rgb = ambient;
+                                    should_notify = true;
                                 }
                             }
                             BgTaskResult::ThumbCached(url, path) => {
-                                app.thumb_cache.insert(url, path);
+                                app.thumb_cache.insert(url, Arc::from(path));
+                                should_notify = true;
                             }
                             BgTaskResult::AudioDevices(devs) => {
                                 app.output_devices = devs;
+                                should_notify = true;
                             }
                         }
                     }
@@ -919,18 +1275,21 @@ impl NocturneApp {
                         .is_some_and(|(_, created)| created.elapsed() > Duration::from_secs(4))
                     {
                         app.action_notice = None;
+                        should_notify = true;
                     }
 
+                    let pending_playlist_before = app.pending_playlist_since;
                     app.check_pending_playlist_timeout();
+                    should_notify |= pending_playlist_before != app.pending_playlist_since;
 
                     if app
                         .delete_confirm_playlist
                         .is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(4))
                     {
                         app.delete_confirm_playlist = None;
+                        should_notify = true;
                     }
 
-                    // Açılışta oturum ve çalma listelerini gecikmesiz yokla
                     if app
                         .startup_refresh_at
                         .is_some_and(|at| Instant::now() >= at)
@@ -957,27 +1316,106 @@ impl NocturneApp {
                         }
                     }
 
-                    // İlk parçada WebView2 ses elementi oluşana kadar EQ'yu canlı tut
                     if let Some(until) = app.pending_eq_reapply_until {
-                        if Instant::now() <= until {
-                            if app.state.is_playing {
+                        let now = Instant::now();
+                        if now <= until {
+                            if app.state.is_playing
+                                && app.pending_eq_reapply_last.is_none_or(|last| {
+                                    now.duration_since(last) >= Duration::from_millis(250)
+                                })
+                            {
                                 app.sync_eq_live();
                                 app.engine.send_command("eq_now");
+                                app.pending_eq_reapply_last = Some(now);
                             }
                         } else {
                             app.pending_eq_reapply_until = None;
+                            app.pending_eq_reapply_last = None;
                         }
                     }
 
-                    let audio_diag = app.audio.get_diagnostics();
-                    if audio_diag.active_mode != app.audio_diag.active_mode {
-                        app.sync_eq_live();
+                    #[cfg(target_os = "linux")]
+                    if let Some((revision, audio_diag)) = app
+                        .audio
+                        .get_diagnostics_if_changed(app.audio_diag_revision)
+                    {
+                        if audio_diag.active_mode != app.audio_diag.active_mode {
+                            app.sync_eq_live();
+                        }
+                        should_notify |= audio_diag != app.audio_diag;
+                        app.audio_diag = audio_diag;
+                        app.audio_diag_revision = revision;
+                        app.share_mode = app.audio_diag.active_mode;
                     }
-                    app.audio_diag = audio_diag;
-                    app.share_mode = app.audio_diag.active_mode;
-                    app.ensure_lyrics_translation();
 
-                    cx.notify();
+                    #[cfg(windows)]
+                    {
+                        let audio_diag = app.audio.get_diagnostics();
+                        let changed = audio_diag.badge != app.audio_diag.badge
+                            || audio_diag.active_device_name != app.audio_diag.active_device_name
+                            || audio_diag.active_mode != app.audio_diag.active_mode
+                            || audio_diag.exclusive_verified != app.audio_diag.exclusive_verified
+                            || audio_diag.sample_rate != app.audio_diag.sample_rate
+                            || audio_diag.bit_depth != app.audio_diag.bit_depth
+                            || audio_diag.channels != app.audio_diag.channels
+                            || audio_diag.eq_active != app.audio_diag.eq_active
+                            || audio_diag.status_detail != app.audio_diag.status_detail;
+                        if changed {
+                            app.audio_diag = audio_diag;
+                            should_notify = true;
+                        }
+                        app.share_mode = app.audio_diag.active_mode;
+                    }
+
+                    let lyrics_revision = app.lyrics.revision();
+                    if lyrics_revision != app.lyrics_revision {
+                        app.lyrics_revision = lyrics_revision;
+                        should_notify = true;
+                        app.ensure_lyrics_translation();
+                    }
+
+                    let updater_state = app.updater.state();
+                    if updater_state != app.updater_state {
+                        if matches!(
+                            &updater_state,
+                            UpdateCheckState::Error(message)
+                                if message.starts_with("İndirme başarısız:")
+                        ) {
+                            let notice = match &updater_state {
+                                UpdateCheckState::Error(message)
+                                    if message.contains("sürüm sayfası açılamadı") =>
+                                {
+                                    text(
+                                        app.language,
+                                        "İndirme başarısız; sürüm sayfası açılamadı.",
+                                    )
+                                }
+                                _ => text(
+                                    app.language,
+                                    "İndirme başarısız; sürüm sayfası açıldı.",
+                                ),
+                            };
+                            app.action_notice = Some((
+                                notice,
+                                Instant::now(),
+                            ));
+                        }
+                        app.updater_state = updater_state;
+                        should_notify = true;
+                    }
+
+                    if app
+                        .config_save_deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline)
+                    {
+                        app.config_save_deadline = None;
+                        app.persist_config();
+                    }
+
+                    if should_notify {
+                        app.last_notified_current_time = app.state.current_time;
+                        cx.notify();
+                    }
                 });
 
                 if ok.is_err() {
@@ -998,9 +1436,15 @@ impl NocturneApp {
             lyrics,
             updater,
             lyrics_scroll_handle: gpui::ScrollHandle::new(),
-            track_list_scroll_handle: gpui::ScrollHandle::new(),
+            home_scroll_handle: gpui::ScrollHandle::new(),
+            track_list_scroll_handle: UniformListScrollHandle::new(),
+            track_list_scrollbar_dragging: false,
+            scrollbar_drag_start_y: 0.0,
+            queue_list_scroll_handle: UniformListScrollHandle::new(),
+            playlist_picker_scroll_handle: UniformListScrollHandle::new(),
             last_scrolled_lyric_idx: None,
             state: PlaybackState::default(),
+            last_notified_current_time: 0.0,
             bg_tx,
             bg_rx,
             theme_id: cfg.theme,
@@ -1012,6 +1456,11 @@ impl NocturneApp {
             next_page_url: None,
             loading_more: false,
             tracks: Vec::new(),
+            home_tracks: Vec::new(),
+            home_tracks_loading: true,
+            autoplay_after_home_fetch: false,
+            autoplay_next_load: false,
+            autoplay_tracks_loaded: false,
             user_playlists: Vec::new(),
             deezer_user_id: None,
             selected_playlist_id: None,
@@ -1045,6 +1494,7 @@ impl NocturneApp {
             startup_refresh_at: Some(Instant::now() + Duration::from_millis(350)),
             startup_refresh_stage: 0,
             pending_eq_reapply_until: None,
+            pending_eq_reapply_last: None,
             cached_artwork_url: String::new(),
             cached_artwork_path: None,
             volume: init_vol,
@@ -1056,6 +1506,10 @@ impl NocturneApp {
             language: cfg.language,
             output_devices: Vec::new(),
             selected_device_id: cfg.selected_device_id,
+            #[cfg(target_os = "linux")]
+            linux_sample_rate: initial_sample_rate,
+            #[cfg(target_os = "linux")]
+            linux_bit_depth: initial_bit_depth,
             share_mode: initial_mode,
             audio_diag: AudioDiagnostics::default(),
             audio_quality: cfg.audio_quality,
@@ -1068,6 +1522,12 @@ impl NocturneApp {
             eq_preset_input: String::new(),
             preset_name_focused: false,
             login_window_open: false,
+            engine_ready: false,
+            config_save_deadline: None,
+            lyrics_revision: 0,
+            updater_state,
+            #[cfg(target_os = "linux")]
+            audio_diag_revision: 0,
         }
     }
 
@@ -1078,16 +1538,20 @@ impl NocturneApp {
         });
     }
 
-    fn queue_thumbnails_for(&mut self, items: &[DeezerTrackItem]) {
-        for track in items {
-            let url = track.album.cover_medium.trim();
-            if url.is_empty()
-                || self.thumb_cache.contains_key(url)
-                || !self.thumb_requested.insert(url.to_string())
-            {
-                continue;
-            }
-            self.thumb_loader.enqueue(url.to_string());
+    fn request_thumbnail(&mut self, url: &str) {
+        let url = url.trim();
+        if url.is_empty()
+            || self.thumb_cache.contains_key(url)
+            || !self.thumb_requested.insert(url.to_string())
+        {
+            return;
+        }
+        self.thumb_loader.enqueue(url.to_string());
+    }
+
+    fn queue_thumbnails_for(&mut self, tracks: &[DeezerTrackItem]) {
+        for track in tracks {
+            self.request_thumbnail(track.album.best_cover_url());
         }
     }
 
@@ -1133,17 +1597,26 @@ impl NocturneApp {
     }
 
     fn apply_route(&mut self, route: BrowseRoute, record: bool) {
+        self.autoplay_after_home_fetch = false;
+        self.autoplay_next_load = false;
+        self.autoplay_tracks_loaded = false;
         self.search_focused = false;
         self.loading_more = false;
         self.next_page_url = None;
         self.track_list_scroll_handle
-            .set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
+            .scroll_to_item(0, gpui::ScrollStrategy::Top);
 
         if record {
             self.push_route(route.clone());
         }
 
         match route {
+            BrowseRoute::Home => {
+                self.loading_loved_tracks = false;
+                self.selected_playlist_id = None;
+                self.active_category = text(self.language, "Ana Sayfa").into();
+                self.is_searching = false;
+            }
             BrowseRoute::Search { query } => {
                 self.search_query = query.clone();
                 self.loading_loved_tracks = false;
@@ -1217,16 +1690,26 @@ impl NocturneApp {
         self.save_config();
     }
 
-    pub fn save_config(&self) {
+    pub fn save_config(&mut self) {
+        self.config_save_deadline = Some(Instant::now() + CONFIG_SAVE_DEBOUNCE);
+    }
+
+    fn persist_config(&self) {
         let cfg = AppConfig {
             volume: self.volume,
             exclusive_mode: self.share_mode == OutputShareMode::Exclusive,
             selected_device_id: self.selected_device_id.clone(),
+            #[cfg(target_os = "linux")]
+            linux_sample_rate: self.linux_sample_rate,
+            #[cfg(target_os = "linux")]
+            linux_bit_depth: self.linux_bit_depth,
             theme: self.theme_id,
             eq_enabled: self.eq_enabled,
             eq_preset_name: self.eq_preset_name.to_string(),
             eq_bands: self.eq_bands,
             eq_preamp_db: self.eq_preamp_db,
+            spatial_enabled: self.audio.is_spatial_enabled(),
+            spatial_mode: self.audio.spatial_mode(),
             language: self.language,
             audio_quality: self.audio_quality,
             normalize_volume: self.normalize_volume,
@@ -1246,7 +1729,7 @@ impl NocturneApp {
                 .map(|bounds| bounds.origin.y.as_f32()),
             window_maximized: self.last_window_maximized,
         };
-        cfg.save();
+        thread::spawn(move || cfg.save());
     }
 
     fn update_window_state(&mut self, window: &Window) {
@@ -1375,6 +1858,63 @@ impl NocturneApp {
         self.engine.set_volume(self.volume);
     }
 
+    fn track_list_scrollbar_metrics(&self) -> (f32, f32, f32, f32, f32) {
+        let scroll_handle = self.track_list_scroll_handle.0.borrow().base_handle.clone();
+        let bounds = scroll_handle.bounds();
+        let track_top = bounds.origin.y.into();
+        let track_height: f32 = bounds.size.height.into();
+        let max_offset: f32 = scroll_handle.max_offset().y.into();
+        let offset: f32 = scroll_handle.offset().y.into();
+        let thumb_height = if track_height > 0.0 {
+            (track_height * track_height / (track_height + max_offset.max(0.0)))
+                .max(28.0)
+                .min(track_height)
+        } else {
+            0.0
+        };
+        let thumb_travel = (track_height - thumb_height).max(0.0);
+        let scroll_ratio = if max_offset > 0.0 {
+            (-offset / max_offset).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let thumb_top = thumb_travel * scroll_ratio;
+
+        (track_top, track_height, max_offset, thumb_height, thumb_top)
+    }
+
+    fn set_track_list_scrollbar_from_y(&self, mouse_y: f32, grab_offset: f32) {
+        let (track_top, track_height, max_offset, thumb_height, _) =
+            self.track_list_scrollbar_metrics();
+        let thumb_travel = (track_height - thumb_height).max(0.0);
+        if max_offset <= 0.0 || thumb_travel <= 0.0 {
+            return;
+        }
+
+        let thumb_top = (mouse_y - track_top - grab_offset).clamp(0.0, thumb_travel);
+        let scroll_ratio = thumb_top / thumb_travel;
+        let scroll_handle = self.track_list_scroll_handle.0.borrow().base_handle.clone();
+        let offset = scroll_handle.offset();
+        scroll_handle.set_offset(point(offset.x, px(-max_offset * scroll_ratio)));
+    }
+
+    fn begin_track_list_scrollbar_drag(&mut self, mouse_y: f32) {
+        let (track_top, _, max_offset, thumb_height, thumb_top) =
+            self.track_list_scrollbar_metrics();
+        if max_offset <= 0.0 {
+            return;
+        }
+
+        let local_y = mouse_y - track_top;
+        self.scrollbar_drag_start_y = if (thumb_top..=thumb_top + thumb_height).contains(&local_y) {
+            local_y - thumb_top
+        } else {
+            thumb_height / 2.0
+        };
+        self.track_list_scrollbar_dragging = true;
+        self.set_track_list_scrollbar_from_y(mouse_y, self.scrollbar_drag_start_y);
+    }
+
     fn toggle_playback(&mut self) {
         self.search_focused = false;
         self.engine.send_command("toggle");
@@ -1499,24 +2039,80 @@ impl NocturneApp {
         }
     }
 
+    fn spawn_home_tracks(tx: Sender<BgTaskResult>) {
+        thread::spawn(move || {
+            let (mut items, _) =
+                Self::fetch_search_page("https://api.deezer.com/chart/0/tracks?limit=25");
+            if items.is_empty() {
+                let top_hits = format!(
+                    "https://api.deezer.com/search?q={}&limit=25",
+                    Self::encode_deezer_query("Top Hits")
+                );
+                let (fallback_tracks, _) = Self::fetch_search_page(&top_hits);
+                items = fallback_tracks;
+            }
+            if items.is_empty() {
+                let phonk = format!(
+                    "https://api.deezer.com/search?q={}&limit=25",
+                    Self::encode_deezer_query("Phonk")
+                );
+                let (fallback_tracks, _) = Self::fetch_search_page(&phonk);
+                items = fallback_tracks;
+            }
+            let _ = tx.send(BgTaskResult::HomeTracks(items));
+        });
+    }
+
+    fn spawn_home_loved_tracks(user_id: u64, tx: Sender<BgTaskResult>) {
+        thread::spawn(move || {
+            let url = format!("https://api.deezer.com/user/{user_id}/tracks?limit=100");
+            let items = Self::fetch_paginated_tracks(url, 10);
+            let _ = tx.send(BgTaskResult::HomeLovedTracks(items));
+        });
+    }
+
+    fn spawn_home_playlist(playlist_id: u64, tx: Sender<BgTaskResult>) {
+        thread::spawn(move || {
+            let url = format!("https://api.deezer.com/playlist/{playlist_id}/tracks?limit=100");
+            let items = Self::fetch_paginated_tracks(url, 10);
+            let _ = tx.send(BgTaskResult::HomePlaylistTracks(playlist_id, items));
+        });
+    }
+
+    fn spawn_home_genre(query: String, tx: Sender<BgTaskResult>) {
+        thread::spawn(move || {
+            let url = format!(
+                "https://api.deezer.com/search?q={}&limit=50",
+                Self::encode_deezer_query(&query)
+            );
+            let (items, _) = Self::fetch_search_page(&url);
+            let _ = tx.send(BgTaskResult::HomeGenreTracks(query, items));
+        });
+    }
+
+    fn encode_deezer_query(query: &str) -> String {
+        query
+            .bytes()
+            .map(|byte| match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                    (byte as char).to_string()
+                }
+                b' ' => "+".to_string(),
+                _ => format!("%{byte:02X}"),
+            })
+            .collect()
+    }
+
     fn spawn_search(query: &str, tx: Sender<BgTaskResult>) {
         let q = query.trim().to_string();
         if q.is_empty() {
             return;
         }
         thread::spawn(move || {
-            let encoded: String = q
-                .bytes()
-                .map(|b| match b {
-                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
-                        (b as char).to_string()
-                    }
-                    b' ' => "+".to_string(),
-                    _ => format!("%{:02X}", b),
-                })
-                .collect();
-
-            let url = format!("https://api.deezer.com/search?q={encoded}&limit=50");
+            let url = format!(
+                "https://api.deezer.com/search?q={}&limit=50",
+                Self::encode_deezer_query(&q)
+            );
             let (items, next) = Self::fetch_search_page(&url);
             let _ = tx.send(BgTaskResult::SearchPage(items, next));
         });
@@ -1691,6 +2287,106 @@ impl NocturneApp {
         );
     }
 
+    fn open_home_playlist(&mut self, playlist: &UserPlaylist, auto_play: bool) {
+        let auto_play = auto_play && self.deezer_user_id.is_some();
+        if auto_play && !self.engine_ready {
+            self.action_notice =
+                Some((text(self.language, "Parça hazırlanıyor..."), Instant::now()));
+        } else if auto_play {
+            self.action_notice = None;
+        } else if self.deezer_user_id.is_none() {
+            self.prompt_for_deezer_login();
+        }
+        self.search_focused = false;
+        self.loading_more = false;
+        self.next_page_url = None;
+        self.track_list_scroll_handle
+            .scroll_to_item(0, gpui::ScrollStrategy::Top);
+        self.loading_loved_tracks = false;
+        if auto_play {
+            self.autoplay_after_home_fetch = false;
+        }
+        self.autoplay_next_load = auto_play;
+        self.autoplay_tracks_loaded = false;
+        self.selected_playlist_id = Some(playlist.id);
+        self.active_category = format!(
+            "{} • {}",
+            text(self.language, "Çalma Listesi"),
+            playlist.title
+        )
+        .into();
+        self.is_searching = true;
+        let route = BrowseRoute::Playlist {
+            id: playlist.id,
+            title: playlist.title.clone(),
+        };
+        self.push_route(route);
+        Self::spawn_home_playlist(playlist.id, self.bg_tx.clone());
+    }
+
+    fn open_home_genre(&mut self, query: &str, label: &str) {
+        let auto_play = self.deezer_user_id.is_some();
+        if !auto_play {
+            self.prompt_for_deezer_login();
+        } else if !self.engine_ready {
+            self.action_notice =
+                Some((text(self.language, "Parça hazırlanıyor..."), Instant::now()));
+        }
+        self.search_focused = false;
+        self.loading_more = false;
+        self.next_page_url = None;
+        self.track_list_scroll_handle
+            .scroll_to_item(0, gpui::ScrollStrategy::Top);
+        self.loading_loved_tracks = false;
+        self.autoplay_after_home_fetch = false;
+        self.autoplay_next_load = auto_play;
+        self.autoplay_tracks_loaded = false;
+        self.selected_playlist_id = None;
+        self.active_category = label.to_string().into();
+        self.is_searching = true;
+        let route = BrowseRoute::Category {
+            query: query.to_string(),
+            label: label.to_string(),
+        };
+        self.push_route(route);
+        Self::spawn_home_genre(query.to_string(), self.bg_tx.clone());
+    }
+
+    fn open_home_loved_tracks(&mut self) {
+        let Some(user_id) = self.deezer_user_id else {
+            self.prompt_for_deezer_login();
+            return;
+        };
+        if !self.engine_ready {
+            self.action_notice =
+                Some((text(self.language, "Parça hazırlanıyor..."), Instant::now()));
+        }
+        self.search_focused = false;
+        self.loading_more = false;
+        self.next_page_url = None;
+        self.track_list_scroll_handle
+            .scroll_to_item(0, gpui::ScrollStrategy::Top);
+        self.loading_loved_tracks = true;
+        self.autoplay_after_home_fetch = false;
+        self.autoplay_next_load = true;
+        self.autoplay_tracks_loaded = false;
+        self.selected_playlist_id = None;
+        self.active_category = text(self.language, "Beğenilen Şarkılar").into();
+        self.is_searching = true;
+        self.push_route(BrowseRoute::LovedTracks);
+        Self::spawn_home_loved_tracks(user_id, self.bg_tx.clone());
+    }
+
+    fn prompt_for_deezer_login(&mut self) {
+        self.action_notice = Some((
+            text(self.language, "Önce Deezer oturumu aç."),
+            Instant::now(),
+        ));
+        if !self.login_window_open {
+            self.login_window_open = self.engine.toggle_login_window();
+        }
+    }
+
     fn toggle_search_track_favorite(&mut self, track_id: u64) {
         self.search_focused = false;
         if self.deezer_user_id.is_none() {
@@ -1751,6 +2447,8 @@ impl NocturneApp {
             return;
         }
         self.engine.refresh_playlists();
+        self.playlist_picker_scroll_handle
+            .scroll_to_item(0, gpui::ScrollStrategy::Top);
         self.playlist_picker_track = Some(track_id);
     }
 
@@ -2051,8 +2749,7 @@ impl NocturneApp {
         pal: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let playlists = self.user_playlists.clone();
-        let language = self.language;
+        let has_playlists = !self.user_playlists.is_empty();
         div()
             .id("playlist-picker-backdrop")
             .absolute()
@@ -2113,7 +2810,7 @@ impl NocturneApp {
                                     .child(text(self.language, "Kapat")),
                             ),
                     )
-                    .when(playlists.is_empty(), |card| {
+                    .when(!has_playlists, |card| {
                         card.child(
                             div()
                                 .p(px(10.0))
@@ -2125,41 +2822,75 @@ impl NocturneApp {
                                 )),
                         )
                     })
-                    .when(!playlists.is_empty(), |card| {
+                    .when(has_playlists, |card| {
                         card.child(
                             div()
                                 .id("playlist-picker-options")
                                 .max_h(px(350.0))
-                                .overflow_y_scroll()
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.0))
-                                .children(playlists.into_iter().map(|playlist| {
-                                    let id = playlist.id;
-                                    div()
-                                        .id(ElementId::Name(format!("add-to-playlist-{id}").into()))
-                                        .px(px(10.0))
-                                        .py(px(9.0))
-                                        .rounded(px(7.0))
-                                        .bg(rgb(pal.bg_row))
-                                        .hover(|s| s.bg(rgb(pal.bg_row_hover)))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .text_size(px(12.0))
-                                        .text_color(rgb(pal.text_primary))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.add_track_to_selected_playlist(id);
-                                            cx.notify();
-                                        }))
-                                        .child(lucide_icon(
-                                            "list-music",
-                                            14.0,
-                                            rgb(pal.text_secondary),
-                                        ))
-                                        .child(playlist.title)
-                                })),
+                                .overflow_hidden()
+                                .child(
+                                    uniform_list(
+                                        "playlist-picker-virtual-items",
+                                        self.user_playlists.len(),
+                                        cx.processor({
+                                            let picker_entity = cx.entity();
+                                            move |this, range: std::ops::Range<usize>, _, _| {
+                                                range
+                                                    .map(|idx| {
+                                                        let Some(playlist) =
+                                                            this.user_playlists.get(idx)
+                                                        else {
+                                                            return div().id(idx).h(px(36.0));
+                                                        };
+                                                        let id = playlist.id;
+                                                        let title = playlist.title.clone();
+                                                        let action_entity = picker_entity.clone();
+                                                            div()
+                                                                .id(ElementId::Name(
+                                                                    format!("add-to-playlist-{id}")
+                                                                        .into(),
+                                                                ))
+                                                                .w_full()
+                                                                .h(px(36.0))
+                                                                .px(px(10.0))
+                                                                .rounded(px(7.0))
+                                                                .bg(rgb(pal.bg_row))
+                                                                .hover(|s| s.bg(rgb(pal.bg_row_hover)))
+                                                                .cursor_pointer()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(8.0))
+                                                                .text_size(px(12.0))
+                                                                .text_color(rgb(pal.text_primary))
+                                                                .on_click(move |_, _, cx| {
+                                                                    let _ = action_entity.update(
+                                                                        cx,
+                                                                        |this, cx| {
+                                                                            this.add_track_to_selected_playlist(id);
+                                                                            cx.notify();
+                                                                        },
+                                                                    );
+                                                                })
+                                                                .child(lucide_icon(
+                                                                    "list-music",
+                                                                    14.0,
+                                                                    rgb(pal.text_secondary),
+                                                                ))
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w(px(0.0))
+                                                                        .overflow_hidden()
+                                                                        .child(title),
+                                                                )
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                            }
+                                        }),
+                                    )
+                                    .size_full()
+                                    .track_scroll(&self.playlist_picker_scroll_handle),
+                                ),
                         )
                     })
                     .when_some(self.playlist_picker_track, move |card, track_id| {
@@ -2183,7 +2914,7 @@ impl NocturneApp {
                                     cx.notify();
                                 }))
                                 .child(lucide_icon("plus", 14.0, rgb(pal.accent_bright)))
-                                .child(text(language, "Yeni çalma listesi oluştur")),
+                                .child(text(self.language, "Yeni çalma listesi oluştur")),
                         )
                     }),
             )
@@ -2236,7 +2967,10 @@ impl NocturneApp {
         if !track.album.cover_medium.is_empty() {
             if track.album.cover_medium != self.cached_artwork_url {
                 self.cached_artwork_url = track.album.cover_medium.clone();
-                self.cached_artwork_path = self.thumb_cache.get(&track.album.cover_medium).cloned();
+                self.cached_artwork_path = self
+                    .thumb_cache
+                    .get(&track.album.cover_medium)
+                    .map(|path| path.to_path_buf());
                 Self::spawn_artwork_download(track.album.cover_medium.clone(), self.bg_tx.clone());
             }
         } else {
@@ -2251,7 +2985,20 @@ impl NocturneApp {
         if self.tracks.is_empty() {
             return;
         }
-        let mut list = self.tracks.clone();
+        self.start_from_track_list(&self.tracks.clone(), start_idx, shuffle);
+    }
+
+    fn start_from_track_list(
+        &mut self,
+        tracks: &[DeezerTrackItem],
+        start_idx: usize,
+        shuffle: bool,
+    ) {
+        self.search_focused = false;
+        if tracks.is_empty() {
+            return;
+        }
+        let mut list = tracks.to_vec();
         let chosen_id = list.get(start_idx).map(|t| t.id).unwrap_or(list[0].id);
 
         if shuffle {
@@ -2270,6 +3017,53 @@ impl NocturneApp {
         self.engine.send_command("eq_now");
         self.engine.play_track_id(track.id);
         self.pending_eq_reapply_until = Some(Instant::now() + Duration::from_secs(4));
+        self.pending_eq_reapply_last = Some(Instant::now());
+    }
+
+    fn start_home_shuffle(&mut self) -> bool {
+        let tracks = if !self.home_tracks.is_empty() {
+            self.home_tracks.clone()
+        } else {
+            self.tracks.clone()
+        };
+        if tracks.is_empty() || !self.engine_ready {
+            return false;
+        }
+        self.start_from_track_list(&tracks, 0, true);
+        true
+    }
+
+    fn quick_shuffle_home(&mut self) {
+        self.search_focused = false;
+        if self.deezer_user_id.is_none() {
+            self.prompt_for_deezer_login();
+            return;
+        }
+
+        if !self.home_tracks.is_empty() || !self.tracks.is_empty() {
+            if self.start_home_shuffle() {
+                self.autoplay_after_home_fetch = false;
+                self.autoplay_tracks_loaded = false;
+            } else {
+                self.autoplay_after_home_fetch = true;
+                self.autoplay_tracks_loaded = true;
+                self.action_notice =
+                    Some((text(self.language, "Parça hazırlanıyor..."), Instant::now()));
+            }
+            return;
+        }
+
+        self.autoplay_after_home_fetch = true;
+        self.autoplay_tracks_loaded = false;
+        if !self.home_tracks_loading
+            && let Some(playlist) = self.user_playlists.first().cloned()
+        {
+            self.open_home_playlist(&playlist, false);
+        } else if !self.home_tracks_loading {
+            self.home_tracks_loading = true;
+            Self::spawn_home_tracks(self.bg_tx.clone());
+        }
+        self.action_notice = Some((text(self.language, "Parça hazırlanıyor..."), Instant::now()));
     }
 
     fn play_queue_index(&mut self, idx: usize) {
@@ -2283,6 +3077,7 @@ impl NocturneApp {
             self.engine.send_command("eq_now");
             self.engine.play_track_id(track.id);
             self.pending_eq_reapply_until = Some(Instant::now() + Duration::from_secs(4));
+            self.pending_eq_reapply_last = Some(Instant::now());
         }
     }
 
@@ -2377,6 +3172,26 @@ impl NocturneApp {
         self.last_track_advance = Instant::now();
         self.last_seek_at = Instant::now();
         if self.repeat_mode == RepeatMode::One {
+            if let Some(idx) = self.queue_index
+                && idx < self.queue.len()
+            {
+                self.play_queue_index(idx);
+                return;
+            }
+            let repeat_id = if self.target_track_id > 0 {
+                self.target_track_id
+            } else {
+                self.state.track_id
+            };
+            if repeat_id > 0 {
+                self.state.current_time = 0.0;
+                self.state.is_playing = true;
+                self.sync_eq_live();
+                self.engine
+                    .set_volume(if self.muted { 0.0 } else { self.volume });
+                self.engine.play_track_id(repeat_id);
+                return;
+            }
             self.state.current_time = 0.0;
             self.state.is_playing = true;
             self.engine.send_command("restart");
@@ -2688,6 +3503,713 @@ impl NocturneApp {
             .child(lucide_icon("disc-3", 14.0, text_col))
             .child(text(language, label))
     }
+
+    fn activate_update_action(&mut self) {
+        match self.updater.state() {
+            UpdateCheckState::Available(_) => match self.updater.download_update() {
+                Ok(true) => {
+                    self.action_notice = Some((
+                        text(self.language, "Güncelleme indirilmeye başladı."),
+                        Instant::now(),
+                    ));
+                }
+                Ok(false) => {
+                    self.action_notice = Some((
+                        text(
+                            self.language,
+                            "İndirme dosyası bulunamadı; sürüm sayfası açıldı.",
+                        ),
+                        Instant::now(),
+                    ));
+                }
+                Err(error) => {
+                    self.action_notice = Some((
+                        format!("{} {error}", text(self.language, "Hata:")),
+                        Instant::now(),
+                    ));
+                }
+            },
+            UpdateCheckState::Downloaded { .. } => {
+                if !self.updater.open_downloaded_file() {
+                    self.action_notice = Some((
+                        text(self.language, "İndirilen dosya açılamadı."),
+                        Instant::now(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render_home(&mut self, pal: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let hour = chrono::Local::now().hour() as u8;
+        let greeting = if hour < 6 {
+            text(self.language, "İyi Geceler")
+        } else if hour < 12 {
+            text(self.language, "Günaydın")
+        } else if hour < 18 {
+            text(self.language, "İyi Günler")
+        } else {
+            text(self.language, "İyi Akşamlar")
+        };
+        #[cfg(target_os = "linux")]
+        let engine_summary = text(self.language, &self.audio_diag.badge);
+        #[cfg(windows)]
+        let engine_summary = text(self.language, "WASAPI • 24-bit / 192 kHz Hi-Fi");
+
+        let genre_data = [
+            ("Drift Phonk", "Bass-heavy night drive", "Drift Phonk"),
+            (
+                "Hi-Fi / Audiophile Test",
+                "Listen closer",
+                "Daft Punk Random Access Memories",
+            ),
+            ("Dark Pop & Trap", "After-hours essentials", "Dark Pop"),
+            (
+                "Caucasian & Russian",
+                "Caucasian and Russian hits",
+                "Babek Mamedrzaev",
+            ),
+            ("Türkçe Hip-Hop", "Yeni nesil Türkçe rap", "Türkçe Rap"),
+            (
+                "Late Night Synthwave",
+                "Neon-lit synth journeys",
+                "Late Night Synthwave",
+            ),
+        ];
+        let language = self.language;
+        let render_genre_card =
+            |index: usize,
+             (label, description, query): (&'static str, &'static str, &'static str)| {
+                let route_label = format!("{} • {}", text(language, "Keşfet"), label);
+                div()
+                    .id(ElementId::Name(format!("home-genre-{index}").into()))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(72.0))
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(pal.bg_panel))
+                    .border_1()
+                    .border_color(rgb(pal.border_subtle))
+                    .hover(|style| {
+                        style
+                            .bg(rgb(pal.bg_row_hover))
+                            .border_color(rgb(pal.accent_bright))
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_home_genre(query, &route_label);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(38.0))
+                            .h(px(38.0))
+                            .flex_shrink_0()
+                            .rounded(px(8.0))
+                            .bg(Self::rgba_with_alpha(pal.accent_bright, 0x30))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(lucide_icon("disc-3", 17.0, rgb(pal.accent_bright))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .h(px(16.0))
+                                    .overflow_hidden()
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal.text_primary))
+                                    .child(text(language, label)),
+                            )
+                            .child(
+                                div()
+                                    .h(px(14.0))
+                                    .overflow_hidden()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(pal.text_secondary))
+                                    .child(text(language, description)),
+                            ),
+                    )
+            };
+        let render_home_playlist = |index: usize, playlist: &UserPlaylist| {
+            let playlist = playlist.clone();
+            let selected_playlist = playlist.clone();
+            div()
+                .id(ElementId::Name(
+                    format!("home-playlist-{}", playlist.id).into(),
+                ))
+                .flex_1()
+                .min_w(px(0.0))
+                .h(px(54.0))
+                .px(px(12.0))
+                .rounded(px(10.0))
+                .bg(rgb(pal.bg_panel))
+                .border_1()
+                .border_color(rgb(pal.border_subtle))
+                .hover(|style| style.bg(rgb(pal.bg_row_hover)))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_home_playlist(&selected_playlist, true);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w(px(34.0))
+                                .h(px(34.0))
+                                .flex_shrink_0()
+                                .rounded(px(7.0))
+                                .bg(rgb(if index % 2 == 0 {
+                                    pal.accent
+                                } else {
+                                    pal.bg_chip
+                                }))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(lucide_icon("list-music", 16.0, rgb(pal.text_primary))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .text_size(px(12.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(pal.text_primary))
+                                .child(playlist.title.clone()),
+                        ),
+                )
+                .child(lucide_icon("play-filled", 13.0, rgb(pal.accent_bright)).flex_shrink_0())
+        };
+
+        let scroll_bounds = self.home_scroll_handle.bounds();
+        let scroll_height: f32 = scroll_bounds.size.height.into();
+        let max_scroll: f32 = self.home_scroll_handle.max_offset().y.into();
+        let current_scroll: f32 = self.home_scroll_handle.offset().y.into();
+        let scrollbar_thumb_height = if scroll_height > 0.0 {
+            (scroll_height * scroll_height / (scroll_height + max_scroll.max(0.0)))
+                .max(26.0)
+                .min(scroll_height)
+        } else {
+            0.0
+        };
+        let scrollbar_thumb_top = if max_scroll > 0.0 {
+            (scroll_height - scrollbar_thumb_height)
+                * (-current_scroll / max_scroll).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let content = div()
+            .id("home-content-stack")
+            .flex()
+            .flex_col()
+            .w_full()
+            .h_auto()
+            .gap(px(20.0))
+            .pb(px(48.0))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h_auto()
+                    .p(px(24.0))
+                    .rounded(px(16.0))
+                    .bg(Self::rgba_with_alpha(pal.accent, 0x35))
+                    .border_1()
+                    .border_color(rgb(pal.border_strong))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(29.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(pal.text_primary))
+                                    .child(greeting),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(pal.text_secondary))
+                                    .child(text(self.language, "Müziğin, kendi ritminde.")),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(3.0))
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(pal.accent_soft_text))
+                                    .child(engine_summary),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("home-quick-shuffle")
+                            .px(px(15.0))
+                            .py(px(10.0))
+                            .rounded(px(9.0))
+                            .bg(rgb(pal.accent))
+                            .hover(|style| style.bg(rgb(pal.accent_bright)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal.text_primary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.quick_shuffle_home();
+                                cx.notify();
+                            }))
+                            .child(lucide_icon("shuffle", 14.0, rgb(pal.text_primary)))
+                            .child(text(self.language, "Hızlı Karışık Çal")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(17.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(pal.text_primary))
+                                    .child(text(self.language, "Hızlı Erişim")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(pal.text_muted))
+                                    .child(text(self.language, "Çalma listelerin")),
+                            ),
+                    )
+                    .when(self.user_playlists.is_empty(), |container| {
+                        container.child(
+                            div()
+                                .p(px(12.0))
+                                .rounded(px(9.0))
+                                .bg(rgb(pal.bg_panel))
+                                .border_1()
+                                .border_color(rgb(pal.border_subtle))
+                                .text_size(px(12.0))
+                                .text_color(rgb(pal.text_secondary))
+                                .child(text(self.language, "Kişisel listelerin burada görünecek.")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .w_full()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .id("home-loved-tracks")
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .h(px(54.0))
+                                            .px(px(12.0))
+                                            .rounded(px(10.0))
+                                            .bg(rgb(pal.bg_panel))
+                                            .border_1()
+                                            .border_color(rgb(pal.border_subtle))
+                                            .hover(|style| style.bg(rgb(pal.bg_row_hover)))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(10.0))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_home_loved_tracks();
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(10.0))
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .w(px(34.0))
+                                                            .h(px(34.0))
+                                                            .flex_shrink_0()
+                                                            .rounded(px(7.0))
+                                                            .bg(Self::rgba_with_alpha(
+                                                                pal.accent, 0x30,
+                                                            ))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(lucide_icon(
+                                                                "heart-filled",
+                                                                16.0,
+                                                                rgb(pal.accent_bright),
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
+                                                            .overflow_hidden()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(pal.text_primary))
+                                                            .child(text(
+                                                                self.language,
+                                                                "Beğenilen Şarkılar",
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                lucide_icon(
+                                                    "play-filled",
+                                                    13.0,
+                                                    rgb(pal.accent_bright),
+                                                )
+                                                .flex_shrink_0(),
+                                            ),
+                                    )
+                                    .children(self.user_playlists.iter().take(2).enumerate().map(
+                                        |(index, playlist)| render_home_playlist(index, playlist),
+                                    ))
+                                    .when(self.user_playlists.is_empty(), |row| {
+                                        row.child(div().flex_1().min_w(px(0.0)))
+                                            .child(div().flex_1().min_w(px(0.0)))
+                                    })
+                                    .when(self.user_playlists.len() == 1, |row| {
+                                        row.child(div().flex_1().min_w(px(0.0)))
+                                    }),
+                            )
+                            .when(self.user_playlists.len() > 2, |grid| {
+                                grid.child(
+                                    div()
+                                        .flex()
+                                        .w_full()
+                                        .gap(px(10.0))
+                                        .children(
+                                            self.user_playlists
+                                                .iter()
+                                                .skip(2)
+                                                .take(3)
+                                                .enumerate()
+                                                .map(|(index, playlist)| {
+                                                    render_home_playlist(index + 2, playlist)
+                                                }),
+                                        )
+                                        .when(self.user_playlists.len() == 3, |row| {
+                                            row.child(div().flex_1().min_w(px(0.0)))
+                                                .child(div().flex_1().min_w(px(0.0)))
+                                        })
+                                        .when(self.user_playlists.len() == 4, |row| {
+                                            row.child(div().flex_1().min_w(px(0.0)))
+                                        }),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(px(17.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(pal.text_primary))
+                            .child(text(self.language, "Türler ve Ruh Halleri")),
+                    )
+                    .child(
+                        div().flex().w_full().gap(px(10.0)).children(
+                            genre_data[..3]
+                                .iter()
+                                .enumerate()
+                                .map(|(index, genre)| render_genre_card(index, *genre)),
+                        ),
+                    )
+                    .child(
+                        div().flex().w_full().gap(px(10.0)).children(
+                            genre_data[3..]
+                                .iter()
+                                .enumerate()
+                                .map(|(index, genre)| render_genre_card(index + 3, *genre)),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .h_auto()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(17.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(pal.text_primary))
+                            .child(text(self.language, "Öne Çıkan Parçalar")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(pal.text_muted))
+                            .child(if self.home_tracks_loading {
+                                text(self.language, "Öneriler yükleniyor...")
+                            } else {
+                                text(self.language, "Deezer listelerinden")
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .h_auto()
+                    .gap(px(6.0))
+                    .children(self.home_tracks.iter().take(20).enumerate().map(
+                        |(index, track)| {
+                            let track_id = track.id;
+                            let title = track.title.clone();
+                            let artist = track.artist.name.clone();
+                            let album = track.album.title.clone();
+                            let subtitle = if album.is_empty() {
+                                artist
+                            } else {
+                                format!("{artist} • {album}")
+                            };
+                            let cover_url = track.album.best_cover_url();
+                            let thumb_path = self.thumb_cache.get(cover_url).cloned();
+                            let has_thumb = thumb_path.is_some();
+                            let track_entity = cx.entity();
+                            let favorite_entity = cx.entity();
+                            let playlist_entity = cx.entity();
+                            let liked = self.liked_track_ids.contains(&track_id);
+                            div()
+                                .id(ElementId::Name(format!("home-track-{track_id}").into()))
+                                .w_full()
+                                .h(px(54.0))
+                                .flex_shrink_0()
+                                .px(px(12.0))
+                                .rounded(px(8.0))
+                                .hover(|style| style.bg(rgb(pal.bg_row_hover)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.0))
+                                .on_click(move |_, _, cx| {
+                                    let _ = track_entity.update(cx, |this, cx| {
+                                        let tracks = this.home_tracks.clone();
+                                        this.start_from_track_list(&tracks, index, false);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    div()
+                                        .w(px(38.0))
+                                        .h(px(38.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(pal.bg_chip))
+                                        .overflow_hidden()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when_some(thumb_path, |cover_box, path| {
+                                            cover_box.child(img(path).size_full())
+                                        })
+                                        .when(!has_thumb, |cover_box| {
+                                            cover_box.child(lucide_icon(
+                                                "music",
+                                                15.0,
+                                                rgb(pal.text_muted),
+                                            ))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(rgb(pal.text_primary))
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(pal.text_muted))
+                                                .child(subtitle),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .child(
+                                            div()
+                                                .min_w(px(38.0))
+                                                .text_right()
+                                                .text_size(px(12.0))
+                                                .text_color(rgb(pal.text_secondary))
+                                                .child(Self::format_time(track.duration as f64)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(ElementId::Name(
+                                                    format!("home-favorite-{track_id}").into(),
+                                                ))
+                                                .p(px(6.0))
+                                                .rounded(px(6.0))
+                                                .hover(|style| style.bg(rgb(pal.bg_chip_hover)))
+                                                .cursor_pointer()
+                                                .on_click(move |_, _, cx| {
+                                                    let _ =
+                                                        favorite_entity.update(cx, |this, cx| {
+                                                            cx.stop_propagation();
+                                                            this.toggle_search_track_favorite(
+                                                                track_id,
+                                                            );
+                                                            cx.notify();
+                                                        });
+                                                })
+                                                .child(lucide_icon(
+                                                    if liked { "heart-filled" } else { "heart" },
+                                                    14.0,
+                                                    rgb(if liked {
+                                                        pal.accent_bright
+                                                    } else {
+                                                        pal.text_muted
+                                                    }),
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(ElementId::Name(
+                                                    format!("home-add-{track_id}").into(),
+                                                ))
+                                                .p(px(6.0))
+                                                .rounded(px(6.0))
+                                                .hover(|style| style.bg(rgb(pal.bg_chip_hover)))
+                                                .cursor_pointer()
+                                                .on_click(move |_, _, cx| {
+                                                    let _ =
+                                                        playlist_entity.update(cx, |this, cx| {
+                                                            cx.stop_propagation();
+                                                            this.open_track_playlist_picker(
+                                                                track_id,
+                                                            );
+                                                            cx.notify();
+                                                        });
+                                                })
+                                                .child(lucide_icon(
+                                                    "list-plus",
+                                                    14.0,
+                                                    rgb(pal.text_muted),
+                                                )),
+                                        ),
+                                )
+                        },
+                    )),
+            );
+
+        div()
+            .id("home-scroll-wrapper")
+            .flex_1()
+            .h_full()
+            .min_h(px(0.0))
+            .w_full()
+            .flex()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("home-scroll-container")
+                    .flex_1()
+                    .h_full()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .overflow_y_scroll()
+                    .p(px(20.0))
+                    .track_scroll(&self.home_scroll_handle)
+                    .child(content),
+            )
+            .child(
+                div()
+                    .id("home-scrollbar-track")
+                    .relative()
+                    .w(px(5.0))
+                    .h_full()
+                    .when(max_scroll > 0.0, |track| {
+                        track.child(
+                            div()
+                                .id("home-scrollbar-thumb")
+                                .absolute()
+                                .top(px(scrollbar_thumb_top))
+                                .left_0()
+                                .right_0()
+                                .h(px(scrollbar_thumb_height))
+                                .rounded(px(3.0))
+                                .bg(rgb(pal.border_strong)),
+                        )
+                    }),
+            )
+    }
 }
 
 impl Focusable for NocturneApp {
@@ -2742,14 +4264,35 @@ impl Render for NocturneApp {
             .map(|t| t.id)
             .unwrap_or(self.target_track_id);
         let in_playlist_view = self.selected_playlist_id.is_some();
+        let is_home = matches!(
+            self.nav_history.get(self.nav_cursor),
+            Some(BrowseRoute::Home)
+        );
         let loved_active = self.loading_loved_tracks
             || self
                 .active_category
                 .as_ref()
                 .starts_with(&text(self.language, "Beğenilen Şarkılar"));
+        let (_, _, scrollbar_max_offset, scrollbar_thumb_height, scrollbar_thumb_top) =
+            self.track_list_scrollbar_metrics();
+        let show_track_list_scrollbar = scrollbar_max_offset > 0.0 || self.tracks.len() > 10;
+        let update_action_label = match &self.updater_state {
+            UpdateCheckState::Available(info) => Some(format!(
+                "v{} {}",
+                info.latest_version,
+                text(self.language, "İndir")
+            )),
+            UpdateCheckState::Downloading { progress_pct, .. } => Some(format!(
+                "{} %{progress_pct}",
+                text(self.language, "İndiriliyor...")
+            )),
+            UpdateCheckState::Downloaded { .. } => Some(text(self.language, "Kur / Klasörde Aç")),
+            _ => None,
+        };
 
         div()
             .id("nocturne-root")
+            .font_family("Inter")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_move(cx.listener(move |this, evt: &MouseMoveEvent, _, cx| {
@@ -2758,13 +4301,26 @@ impl Render for NocturneApp {
                     this.set_volume_from_mouse_x(move_x, volume_slider_right);
                     cx.notify();
                 }
+                if this.track_list_scrollbar_dragging {
+                    let move_y: f32 = evt.position.y.into();
+                    this.set_track_list_scrollbar_from_y(move_y, this.scrollbar_drag_start_y);
+                    cx.notify();
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    let mut should_notify = false;
+                    if this.track_list_scrollbar_dragging {
+                        this.track_list_scrollbar_dragging = false;
+                        should_notify = true;
+                    }
                     if this.volume_dragging {
                         this.volume_dragging = false;
                         this.save_config();
+                        should_notify = true;
+                    }
+                    if should_notify {
                         cx.notify();
                     }
                 }),
@@ -2938,7 +4494,8 @@ impl Render for NocturneApp {
                                             pal.text_secondary
                                         }),
                                     ))
-                                    .child(self.audio_diag.badge.clone()),
+                                    .flex_shrink_0()
+                                    .child(text(self.language, &self.audio_diag.badge)),
                             ),
                     )
                     .child(
@@ -3011,8 +4568,7 @@ impl Render for NocturneApp {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .when_some(self.updater.available_update(), |bar, upd| {
-                                let ver = upd.latest_version;
+                            .when_some(update_action_label, |bar, label| {
                                 bar.child(
                                     div()
                                         .id("topbar-update-available")
@@ -3032,11 +4588,15 @@ impl Render for NocturneApp {
                                         .text_color(rgb(0xECFDF5))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.search_focused = false;
-                                            this.updater.open_update_download();
+                                            this.activate_update_action();
                                             cx.notify();
                                         }))
-                                        .child(lucide_icon("download", 13.5, rgb(0xECFDF5)))
-                                        .child(format!("v{ver} İndir")),
+                                        .child(lucide_icon(
+                                            "download",
+                                            13.5,
+                                            rgb(0xECFDF5),
+                                        ))
+                                        .child(label),
                                 )
                             })
                             .child(
@@ -3269,6 +4829,44 @@ impl Render for NocturneApp {
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(rgb(pal.text_muted))
                                     .child(text(self.language, "KİTAPLIĞIM")),
+                            )
+                            .child(
+                                div()
+                                    .id("nav-home")
+                                    .px(px(10.0))
+                                    .py(px(8.0))
+                                    .rounded(px(7.0))
+                                    .bg(if is_home {
+                                        rgb(pal.bg_row_active)
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .hover(|style| style.bg(rgb(pal.bg_row_hover)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_size(px(12.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(if is_home {
+                                        pal.accent_bright
+                                    } else {
+                                        pal.text_secondary
+                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.apply_route(BrowseRoute::Home, true);
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(
+                                        "home",
+                                        14.0,
+                                        rgb(if is_home {
+                                            pal.accent_bright
+                                        } else {
+                                            pal.text_secondary
+                                        }),
+                                    ))
+                                    .child(text(self.language, "Ana Sayfa")),
                             )
                             .child(
                                 div()
@@ -3518,12 +5116,18 @@ impl Render for NocturneApp {
                     .child(
                         div()
                             .flex_1()
-                            .p(px(20.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(12.0))
-                            .overflow_hidden()
-                            .child(
+                            .when(!is_home, |panel| {
+                                panel
+                                    .p(px(20.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(12.0))
+                                    .overflow_hidden()
+                            })
+                            .when(is_home, |panel| {
+                                panel.child(self.render_home(pal, cx))
+                            })
+                            .when(!is_home, |panel| panel.child(
                                 div()
                                     .flex()
                                     .items_center()
@@ -3603,19 +5207,71 @@ impl Render for NocturneApp {
                                                         .child(text(self.language, "Yükleniyor...")),
                                                 )
                                             }),
-                                    ),
+                                    )),
                             )
                             .child(
                                 div()
                                     .id("track-list-scroll")
+                                    .relative()
                                     .flex_1()
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(5.0))
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.track_list_scroll_handle)
-                                    .children(self.tracks.iter().enumerate().map(
-                                        |(idx, track)| {
+                                    .overflow_hidden()
+                                    .child(
+                                        uniform_list(
+                                            "track-list-virtual-items",
+                                            self.tracks.len()
+                                                + usize::from(self.next_page_url.is_some()),
+                                            cx.processor({
+                                                let app_entity = cx.entity();
+                                                move |this, range: std::ops::Range<usize>, _, _| {
+                                                    range
+                                                        .map(|idx| {
+                                                            if idx == this.tracks.len() {
+                                                                let action_entity =
+                                                                    app_entity.clone();
+                                                                return div()
+                                                                    .id("load-more-search-wrapper")
+                                                                    .w_full()
+                                                                    .h(px(59.0))
+                                                                    .pb(px(5.0))
+                                                                    .child(
+                                                                        div()
+                                                                    .id("load-more-search-btn")
+                                                                    .w_full()
+                                                                    .h(px(54.0))
+                                                                    .rounded(px(8.0))
+                                                                    .bg(rgb(pal.bg_chip))
+                                                                    .border_1()
+                                                                    .border_color(rgb(pal.border_strong))
+                                                                    .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
+                                                                    .cursor_pointer()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .text_size(px(11.5))
+                                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                    .text_color(rgb(pal.accent_soft_text))
+                                                                    .on_click(move |_, _, cx| {
+                                                                        let _ = action_entity.update(cx, |this, cx| {
+                                                                            this.load_more_search();
+                                                                            cx.notify();
+                                                                        });
+                                                                    })
+                                                                    .child(if this.loading_more {
+                                                                        text(this.language, "Yükleniyor...")
+                                                                    } else {
+                                                                        text(this.language, "Daha Fazla Yükle")
+                                                                    }),
+                                                                    );
+                                                            }
+                                                            let Some(track) =
+                                                                this.tracks.get(idx).cloned()
+                                                            else {
+                                                                return div().id(idx).h(px(54.0));
+                                                            };
+                                                            this.request_thumbnail(
+                                                                &track.album.cover_medium,
+                                                            );
                                             let track_id = track.id;
                                             let t_title = track.title.clone();
                                             let artist_clone = track.artist.clone();
@@ -3624,18 +5280,34 @@ impl Render for NocturneApp {
                                             let t_album = track.album.title.clone();
                                             let t_dur = Self::format_time(track.duration as f64);
                                             let is_current = active_queue_id == track_id;
-                                            let is_liked = self.liked_track_ids.contains(&track_id);
-                                            let thumb_path = self
+                                            let is_liked = this.liked_track_ids.contains(&track_id);
+                                            let thumb_path = this
                                                 .thumb_cache
                                                 .get(&track.album.cover_medium)
                                                 .cloned();
+                                            let row_entity = app_entity.clone();
+                                            let artist_entity = app_entity.clone();
+                                            let album_entity_for_click = app_entity.clone();
+                                            let favorite_entity = app_entity.clone();
+                                            let playlist_entity = app_entity.clone();
+                                            let remove_entity = app_entity.clone();
 
                                             div()
                                                 .id(ElementId::Name(
+                                                    format!("track-row-wrapper-{idx}-{track_id}")
+                                                        .into(),
+                                                ))
+                                                .w_full()
+                                                .h(px(59.0))
+                                                .pb(px(5.0))
+                                                .child(
+                                                    div()
+                                                .id(ElementId::Name(
                                                     format!("track-row-{idx}-{track_id}").into(),
                                                 ))
+                                                .w_full()
+                                                .h(px(54.0))
                                                 .px(px(13.0))
-                                                .py(px(7.5))
                                                 .rounded(px(9.0))
                                                 .bg(if is_current {
                                                     rgb(pal.bg_row_active)
@@ -3654,13 +5326,18 @@ impl Render for NocturneApp {
                                                 .items_center()
                                                 .justify_between()
                                                 .gap(px(12.0))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.start_from_current_list(idx, false);
-                                                    cx.notify();
-                                                }))
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = row_entity.update(cx, |this, cx| {
+                                                        this.start_from_current_list(idx, false);
+                                                        cx.notify();
+                                                    });
+                                                })
                                                 .child(
                                                     div()
                                                         .flex()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .overflow_hidden()
                                                         .items_center()
                                                         .gap(px(11.0))
                                                         .child(
@@ -3710,7 +5387,7 @@ impl Render for NocturneApp {
                                                                     },
                                                                 )
                                                                 .when(
-                                                                    !self.thumb_cache.contains_key(
+                                                                    !this.thumb_cache.contains_key(
                                                                         &track.album.cover_medium,
                                                                     ),
                                                                     |cover_box| {
@@ -3726,6 +5403,9 @@ impl Render for NocturneApp {
                                                         )
                                                         .child(
                                                             div()
+                                                                .flex_1()
+                                                                .min_w(px(0.0))
+                                                                .overflow_hidden()
                                                                 .flex()
                                                                 .flex_col()
                                                                 .gap(px(2.0))
@@ -3764,13 +5444,13 @@ impl Render for NocturneApp {
                                                                                         pal.accent_bright,
                                                                                     ))
                                                                                 })
-                                                                                .on_click(cx.listener(
-                                                                                    move |this, _, _, cx| {
+                                                                                .on_click(move |_, _, cx| {
+                                                                                    let _ = artist_entity.update(cx, |this, cx| {
                                                                                         cx.stop_propagation();
                                                                                         this.open_artist(&artist_clone);
                                                                                         cx.notify();
-                                                                                    },
-                                                                                ))
+                                                                                    });
+                                                                                })
                                                                                 .child(t_artist),
                                                                         )
                                                                         .when(
@@ -3789,13 +5469,13 @@ impl Render for NocturneApp {
                                                                                                 pal.accent_bright,
                                                                                             ))
                                                                                         })
-                                                                                        .on_click(cx.listener(
-                                                                                            move |this, _, _, cx| {
+                                                                                        .on_click(move |_, _, cx| {
+                                                                                            let _ = album_entity_for_click.update(cx, |this, cx| {
                                                                                                 cx.stop_propagation();
                                                                                                 this.open_album(&album_clone);
                                                                                                 cx.notify();
-                                                                                            },
-                                                                                        ))
+                                                                                            });
+                                                                                        })
                                                                                         .child(t_album),
                                                                                 )
                                                                             },
@@ -3806,10 +5486,12 @@ impl Render for NocturneApp {
                                                 .child(
                                                     div()
                                                         .flex()
+                                                        .flex_shrink_0()
                                                         .items_center()
                                                         .gap(px(8.0))
                                                         .child(
                                                             div()
+                                                                .flex_shrink_0()
                                                                 .text_size(px(12.0))
                                                                 .text_color(rgb(pal.text_muted))
                                                                 .child(t_dur),
@@ -3817,6 +5499,7 @@ impl Render for NocturneApp {
                                                         .child(
                                                             div()
                                                                 .id(ElementId::Name(format!("favorite-track-{track_id}").into()))
+                                                                .flex_shrink_0()
                                                                 .w(px(28.0))
                                                                 .h(px(26.0))
                                                                 .rounded(px(6.0))
@@ -3832,11 +5515,13 @@ impl Render for NocturneApp {
                                                                 .flex()
                                                                 .items_center()
                                                                 .justify_center()
-                                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                                    cx.stop_propagation();
-                                                                    this.toggle_search_track_favorite(track_id);
-                                                                    cx.notify();
-                                                                }))
+                                                                .on_click(move |_, _, cx| {
+                                                                    let _ = favorite_entity.update(cx, |this, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.toggle_search_track_favorite(track_id);
+                                                                        cx.notify();
+                                                                    });
+                                                                })
                                                                 .child(lucide_icon(
                                                                     if is_liked {
                                                                         "heart-filled"
@@ -3854,6 +5539,7 @@ impl Render for NocturneApp {
                                                         .child(
                                                             div()
                                                                 .id(ElementId::Name(format!("playlist-add-track-{track_id}").into()))
+                                                                .flex_shrink_0()
                                                                 .w(px(28.0))
                                                                 .h(px(26.0))
                                                                 .rounded(px(6.0))
@@ -3863,11 +5549,13 @@ impl Render for NocturneApp {
                                                                 .flex()
                                                                 .items_center()
                                                                 .justify_center()
-                                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                                    cx.stop_propagation();
-                                                                    this.open_track_playlist_picker(track_id);
-                                                                    cx.notify();
-                                                                }))
+                                                                .on_click(move |_, _, cx| {
+                                                                    let _ = playlist_entity.update(cx, |this, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.open_track_playlist_picker(track_id);
+                                                                        cx.notify();
+                                                                    });
+                                                                })
                                                                 .child(lucide_icon(
                                                                     "list-plus",
                                                                     14.0,
@@ -3883,6 +5571,7 @@ impl Render for NocturneApp {
                                                                         )
                                                                         .into(),
                                                                     ))
+                                                                    .flex_shrink_0()
                                                                     .w(px(28.0))
                                                                     .h(px(26.0))
                                                                     .rounded(px(6.0))
@@ -3892,15 +5581,15 @@ impl Render for NocturneApp {
                                                                     .flex()
                                                                     .items_center()
                                                                     .justify_center()
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, _, cx| {
+                                                                    .on_click(move |_, _, cx| {
+                                                                        let _ = remove_entity.update(cx, |this, cx| {
                                                                             cx.stop_propagation();
                                                                             this.remove_track_from_current_playlist(
                                                                                 track_id,
                                                                             );
                                                                             cx.notify();
-                                                                        },
-                                                                    ))
+                                                                        });
+                                                                    })
                                                                     .child(lucide_icon(
                                                                         "minus",
                                                                         14.0,
@@ -3909,35 +5598,55 @@ impl Render for NocturneApp {
                                                             )
                                                         }),
                                                 )
-                                        },
-                                    ))
-                                    .when(self.next_page_url.is_some(), |list| {
-                                        list.child(
+                                                )
+                                                        })
+                                                        .collect::<Vec<_>>()
+                                                }
+                                            }),
+                                        )
+                                        .flex_1()
+                                        .h_full()
+                                        .track_scroll(&self.track_list_scroll_handle),
+                                    )
+                                    .when(show_track_list_scrollbar, |container| {
+                                        container.child(
                                             div()
-                                                .id("load-more-search-btn")
-                                                .mt(px(4.0))
-                                                .py(px(9.0))
-                                                .rounded(px(8.0))
-                                                .bg(rgb(pal.bg_chip))
-                                                .border_1()
-                                                .border_color(rgb(pal.border_strong))
-                                                .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_size(px(11.5))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(rgb(pal.accent_soft_text))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.load_more_search();
-                                                    cx.notify();
-                                                }))
-                                                .child(if self.loading_more {
-                                                    text(self.language, "Yükleniyor...")
-                                                } else {
-                                                    text(self.language, "Daha Fazla Yükle")
-                                                }),
+                                                .id("track-list-scrollbar")
+                                                .relative()
+                                                .w(px(8.0))
+                                                .h_full()
+                                                .bg(rgba(0xFFFFFF0A))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(
+                                                        |this, evt: &MouseDownEvent, _, cx| {
+                                                            let mouse_y: f32 =
+                                                                evt.position.y.into();
+                                                            this.begin_track_list_scrollbar_drag(
+                                                                mouse_y,
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("track-list-scrollbar-thumb")
+                                                        .absolute()
+                                                        .top(px(scrollbar_thumb_top))
+                                                        .left_0()
+                                                        .right_0()
+                                                        .h(px(scrollbar_thumb_height))
+                                                        .rounded(px(4.0))
+                                                        .bg(if self.track_list_scrollbar_dragging {
+                                                            rgb(pal.accent_bright)
+                                                        } else {
+                                                            rgb(pal.border_strong)
+                                                        })
+                                                        .hover(|style| {
+                                                            style.bg(rgb(pal.accent_bright))
+                                                        }),
+                                                ),
                                         )
                                     }),
                             ),
@@ -4483,17 +6192,31 @@ impl Render for NocturneApp {
                                         div()
                                             .id("queue-list-scroll")
                                             .flex_1()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(4.0))
-                                            .overflow_y_scroll()
-                                            .children(self.queue.iter().enumerate().map(
-                                                |(q_idx, q_track)| {
-                                                    let is_q_cur = self.queue_index == Some(q_idx);
-                                                    let q_thumb = self
+                                            .overflow_hidden()
+                                            .child(
+                                                uniform_list(
+                                                    "queue-list-virtual-items",
+                                                    self.queue.len(),
+                                                    cx.processor({
+                                                        let queue_entity = cx.entity();
+                                                        move |this, range: std::ops::Range<usize>, _, _| {
+                                                            range
+                                                                .map(|q_idx| {
+                                                    let Some(q_track) =
+                                                        this.queue.get(q_idx).cloned()
+                                                    else {
+                                                        return div().id(q_idx).h(px(44.0));
+                                                    };
+                                                    this.request_thumbnail(
+                                                        &q_track.album.cover_medium,
+                                                    );
+                                                    let is_q_cur = this.queue_index == Some(q_idx);
+                                                    let q_thumb = this
                                                         .thumb_cache
                                                         .get(&q_track.album.cover_medium)
                                                         .cloned();
+                                                    let play_entity = queue_entity.clone();
+                                                    let remove_entity = queue_entity.clone();
                                                     div()
                                                         .id(ElementId::Name(
                                                             format!(
@@ -4502,8 +6225,9 @@ impl Render for NocturneApp {
                                                             )
                                                             .into(),
                                                         ))
+                                                        .w_full()
+                                                        .h(px(44.0))
                                                         .px(px(8.0))
-                                                        .py(px(6.0))
                                                         .rounded(px(6.0))
                                                         .bg(if is_q_cur {
                                                             rgb(pal.bg_row_active)
@@ -4516,17 +6240,18 @@ impl Render for NocturneApp {
                                                         .items_center()
                                                         .justify_between()
                                                         .gap(px(8.0))
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
+                                                        .on_click(move |_, _, cx| {
+                                                            let _ = play_entity.update(cx, |this, cx| {
                                                                 this.play_queue_index(q_idx);
                                                                 cx.notify();
-                                                            },
-                                                        ))
+                                                            });
+                                                        })
                                                         .when_some(q_thumb, |row, path| {
                                                             row.child(
                                                                 div()
                                                                     .w(px(28.0))
                                                                     .h(px(28.0))
+                                                                    .flex_shrink_0()
                                                                     .rounded(px(4.0))
                                                                     .overflow_hidden()
                                                                     .child(img(path).size_full()),
@@ -4537,6 +6262,7 @@ impl Render for NocturneApp {
                                                                 .flex()
                                                                 .flex_col()
                                                                 .flex_1()
+                                                                .min_w(px(0.0))
                                                                 .overflow_hidden()
                                                                 .child(
                                                                     div()
@@ -4582,19 +6308,27 @@ impl Render for NocturneApp {
                                                                 .flex()
                                                                 .items_center()
                                                                 .justify_center()
-                                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                                    cx.stop_propagation();
-                                                                    this.remove_queue_item(q_idx);
-                                                                    cx.notify();
-                                                                }))
+                                                                .on_click(move |_, _, cx| {
+                                                                    let _ = remove_entity.update(cx, |this, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.remove_queue_item(q_idx);
+                                                                        cx.notify();
+                                                                    });
+                                                                })
                                                                 .child(lucide_icon(
                                                                     "x",
                                                                     12.0,
                                                                     rgb(pal.text_secondary),
                                                                 )),
                                                         )
-                                                },
-                                            )),
+                                                                })
+                                                                .collect::<Vec<_>>()
+                                                        }
+                                                    }),
+                                                )
+                                                .size_full()
+                                                .track_scroll(&self.queue_list_scroll_handle),
+                                            ),
                                     )
                             })
                             .when(!self.lyrics_drawer_open && !self.queue_drawer_open, |panel| {
@@ -5075,6 +6809,15 @@ fn main() {
     let app = gpui_platform::application().with_assets(NocturneAssets);
 
     app.run(|cx: &mut App| {
+        let _ = cx.text_system().add_fonts(vec![
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Inter-Regular.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Inter-Medium.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Inter-SemiBold.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Inter-Bold.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Inter-Italic.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/SonoraHangul.ttf")),
+        ]);
+
         let config = AppConfig::load();
         let window_size = match (config.window_width, config.window_height) {
             (Some(width), Some(height)) if width.is_finite() && height.is_finite() => {
@@ -5107,6 +6850,7 @@ fn main() {
         let window_handle = cx
             .open_window(
                 WindowOptions {
+                    app_id: Some("nocturne".into()),
                     window_bounds: Some(window_bounds),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Nocturne".into()),
@@ -5115,6 +6859,8 @@ fn main() {
                     ..Default::default()
                 },
                 |window, cx| {
+                    #[cfg(target_os = "linux")]
+                    crate::linux_icon::apply_window_icon(window);
                     cx.new(|cx| {
                         cx.observe_window_bounds(window, |app: &mut NocturneApp, window, _cx| {
                             app.update_window_state(window);
@@ -5131,7 +6877,7 @@ fn main() {
             if let Some(ref view) = view_entity {
                 let _ = view.update(cx, |app, _| {
                     app.discord_rpc.clear();
-                    app.save_config();
+                    app.persist_config();
                 });
             }
             if cx.windows().is_empty() {

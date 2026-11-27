@@ -1,3 +1,4 @@
+use crate::spatial_audio::{SpatialAudioController, SpatialDspEngine, SpatialMode};
 use biquad::{Biquad, Coefficients, DirectForm2Transposed, Q_BUTTERWORTH_F32, ToHertz, Type};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
@@ -65,6 +66,7 @@ struct EngineShared {
     eq_enabled: Arc<AtomicBool>,
     bands: Arc<Mutex<[f32; 10]>>,
     preamp_db: Arc<AtomicU32>,
+    spatial: SpatialAudioController,
     selected_device_id: Arc<Mutex<Option<String>>>,
     restart_flag: Arc<AtomicBool>,
     web_eq_applied: Arc<AtomicBool>,
@@ -88,6 +90,7 @@ impl AudioEngine {
             eq_enabled: Arc::new(AtomicBool::new(initial_eq_enabled)),
             bands: Arc::new(Mutex::new(initial_bands)),
             preamp_db: Arc::new(AtomicU32::new(initial_preamp_db.to_bits())),
+            spatial: SpatialAudioController::new(false, SpatialMode::Off),
             selected_device_id: Arc::new(Mutex::new(initial_device_id)),
             restart_flag: Arc::new(AtomicBool::new(false)),
             web_eq_applied: Arc::new(AtomicBool::new(false)),
@@ -146,6 +149,30 @@ impl AudioEngine {
         self.shared.restart_flag.store(true, Ordering::Relaxed);
     }
 
+    pub fn set_spatial(&self, enabled: bool, mode: SpatialMode) {
+        self.shared.spatial.set_enabled(enabled);
+        self.shared.spatial.set_mode(mode);
+
+        let eq_on = self.shared.eq_enabled.load(Ordering::Relaxed);
+        let verified = self.shared.web_eq_applied.load(Ordering::Relaxed);
+        let spatial_on = self.shared.spatial.active_mode() != SpatialMode::Off;
+
+        if let Ok(mut diagnostics) = self.shared.diagnostics.lock() {
+            diagnostics.eq_active = match diagnostics.active_mode {
+                OutputShareMode::Shared => (eq_on && verified) || spatial_on,
+                OutputShareMode::Exclusive => eq_on || spatial_on,
+            };
+        }
+    }
+
+    pub fn spatial_mode(&self) -> SpatialMode {
+        self.shared.spatial.mode()
+    }
+
+    pub fn is_spatial_enabled(&self) -> bool {
+        self.shared.spatial.is_enabled()
+    }
+
     pub fn set_eq(&self, enabled: bool, new_bands: [f32; 10], preamp_db: f32) {
         self.shared.eq_enabled.store(enabled, Ordering::Relaxed);
         if let Ok(mut guard) = self.shared.bands.lock() {
@@ -156,10 +183,11 @@ impl AudioEngine {
             .store(preamp_db.clamp(-12.0, 6.0).to_bits(), Ordering::Relaxed);
 
         let verified = self.shared.web_eq_applied.load(Ordering::Relaxed);
+        let spatial_on = self.shared.spatial.active_mode() != SpatialMode::Off;
         if let Ok(mut diagnostics) = self.shared.diagnostics.lock() {
             diagnostics.eq_active = match diagnostics.active_mode {
-                OutputShareMode::Shared => enabled && verified,
-                OutputShareMode::Exclusive => enabled,
+                OutputShareMode::Shared => (enabled && verified) || spatial_on,
+                OutputShareMode::Exclusive => enabled || spatial_on,
             };
         }
     }
@@ -167,10 +195,11 @@ impl AudioEngine {
     pub fn set_web_eq_applied(&self, applied: bool) {
         self.shared.web_eq_applied.store(applied, Ordering::Relaxed);
         let eq_on = self.shared.eq_enabled.load(Ordering::Relaxed);
+        let spatial_on = self.shared.spatial.active_mode() != SpatialMode::Off;
         if let Ok(mut diagnostics) = self.shared.diagnostics.lock() {
             diagnostics.eq_active = match diagnostics.active_mode {
-                OutputShareMode::Shared => eq_on && applied,
-                OutputShareMode::Exclusive => eq_on,
+                OutputShareMode::Shared => (eq_on && applied) || spatial_on,
+                OutputShareMode::Exclusive => eq_on || spatial_on,
             };
         }
     }
@@ -358,6 +387,7 @@ fn shared_status_text(
     channels: usize,
     eq_on: bool,
     eq_verified: bool,
+    spatial_mode: SpatialMode,
 ) -> String {
     let eq = if !eq_on {
         "EQ kapalı (bypass)"
@@ -366,7 +396,12 @@ fn shared_status_text(
     } else {
         "EQ WebView2 ses zincirine bağlanmayı bekliyor"
     };
-    format!("AKTİF: WASAPI Shared • {rate} Hz / {bits}-bit • {channels} Kanal • {eq}")
+    let spatial = if spatial_mode == SpatialMode::Off {
+        String::new()
+    } else {
+        format!(" • Spatial: {}", spatial_mode.display_name())
+    };
+    format!("AKTİF: WASAPI Shared • {rate} Hz / {bits}-bit • {channels} Kanal • {eq}{spatial}")
 }
 
 fn run_shared_monitor(shared: &EngineShared) -> anyhow::Result<()> {
@@ -384,6 +419,7 @@ fn run_shared_monitor(shared: &EngineShared) -> anyhow::Result<()> {
 
     let eq_on = shared.eq_enabled.load(Ordering::Relaxed);
     let eq_verified = shared.web_eq_applied.load(Ordering::Relaxed);
+    let active_spatial = shared.spatial.active_mode();
 
     if let Ok(mut diagnostics) = shared.diagnostics.lock() {
         diagnostics.badge = AudioEngine::format_badge(rate, bits, OutputShareMode::Shared);
@@ -393,8 +429,9 @@ fn run_shared_monitor(shared: &EngineShared) -> anyhow::Result<()> {
         diagnostics.sample_rate = rate;
         diagnostics.bit_depth = bits;
         diagnostics.channels = channels;
-        diagnostics.eq_active = eq_on && eq_verified;
-        diagnostics.status_detail = shared_status_text(rate, bits, channels, eq_on, eq_verified);
+        diagnostics.eq_active = (eq_on && eq_verified) || active_spatial != SpatialMode::Off;
+        diagnostics.status_detail =
+            shared_status_text(rate, bits, channels, eq_on, eq_verified, active_spatial);
     }
 
     let mut last_device_check = Instant::now();
@@ -403,16 +440,17 @@ fn run_shared_monitor(shared: &EngineShared) -> anyhow::Result<()> {
     while !shared.restart_flag.load(Ordering::Relaxed) {
         let eq_on = shared.eq_enabled.load(Ordering::Relaxed);
         let eq_verified = shared.web_eq_applied.load(Ordering::Relaxed);
+        let active_spatial = shared.spatial.active_mode();
 
         if let Ok(mut diagnostics) = shared.diagnostics.lock() {
-            diagnostics.eq_active = eq_on && eq_verified;
+            diagnostics.eq_active = (eq_on && eq_verified) || active_spatial != SpatialMode::Off;
         }
 
         if last_status.elapsed() >= Duration::from_secs(1) {
             last_status = Instant::now();
             if let Ok(mut diagnostics) = shared.diagnostics.lock() {
                 diagnostics.status_detail =
-                    shared_status_text(rate, bits, channels, eq_on, eq_verified);
+                    shared_status_text(rate, bits, channels, eq_on, eq_verified, active_spatial);
             }
         }
 
@@ -518,7 +556,8 @@ fn run_exclusive_bridge(shared: &EngineShared) -> anyhow::Result<()> {
         diagnostics.sample_rate = rate;
         diagnostics.bit_depth = bits;
         diagnostics.channels = channels;
-        diagnostics.eq_active = shared.eq_enabled.load(Ordering::Relaxed);
+        diagnostics.eq_active = shared.eq_enabled.load(Ordering::Relaxed)
+            || shared.spatial.active_mode() != SpatialMode::Off;
         diagnostics.status_detail = format!(
             "DOĞRULANDI: Donanım kilidi aktif ({} Hz / {}-bit PCM, min periyot {}µs)",
             rate,
@@ -533,6 +572,7 @@ fn run_exclusive_bridge(shared: &EngineShared) -> anyhow::Result<()> {
     let mut filters_by_channel = (0..channel_count)
         .map(|_| build_filters(rate as f32, &last_gains))
         .collect::<Vec<_>>();
+    let mut spatial_engine = SpatialDspEngine::new(rate as u32);
 
     capture_client
         .start_stream()
@@ -567,6 +607,7 @@ fn run_exclusive_bridge(shared: &EngineShared) -> anyhow::Result<()> {
         }
 
         let is_eq = shared.eq_enabled.load(Ordering::Relaxed);
+        let active_spatial = shared.spatial.active_mode();
         let current_preamp_db = f32::from_bits(shared.preamp_db.load(Ordering::Relaxed));
         if let Ok(gains) = shared.bands.lock() {
             let bands_changed = *gains != last_gains;
@@ -593,26 +634,45 @@ fn run_exclusive_bridge(shared: &EngineShared) -> anyhow::Result<()> {
             }
         }
 
-        let mut ch_idx = 0usize;
-        while cap_deque.len() >= 4 {
-            let b0 = cap_deque.pop_front().unwrap_or(0);
-            let b1 = cap_deque.pop_front().unwrap_or(0);
-            let b2 = cap_deque.pop_front().unwrap_or(0);
-            let b3 = cap_deque.pop_front().unwrap_or(0);
-            let mut sample = f32::from_le_bytes([b0, b1, b2, b3]);
+        let frame_bytes = channel_count * 4;
+        while cap_deque.len() >= frame_bytes {
+            let mut frame = [0.0_f32; 8];
+            for ch in 0..channel_count.min(8) {
+                let b0 = cap_deque.pop_front().unwrap_or(0);
+                let b1 = cap_deque.pop_front().unwrap_or(0);
+                let b2 = cap_deque.pop_front().unwrap_or(0);
+                let b3 = cap_deque.pop_front().unwrap_or(0);
+                let mut sample = f32::from_le_bytes([b0, b1, b2, b3]);
 
-            if is_eq {
-                sample *= preamp;
-                let ch = ch_idx % channel_count;
-                if let Some(filters) = filters_by_channel.get_mut(ch) {
-                    for f in filters {
-                        sample = f.run(sample);
+                if is_eq {
+                    sample *= preamp;
+                    if let Some(filters) = filters_by_channel.get_mut(ch) {
+                        for f in filters {
+                            sample = f.run(sample);
+                        }
                     }
                 }
+                frame[ch] = sample;
+            }
+            for _ in 8..channel_count {
+                let _ = (
+                    cap_deque.pop_front(),
+                    cap_deque.pop_front(),
+                    cap_deque.pop_front(),
+                    cap_deque.pop_front(),
+                );
             }
 
-            ch_idx += 1;
-            pcm_ring.push_back(soft_limit(sample));
+            if channel_count == 2 {
+                let (out_l, out_r) =
+                    spatial_engine.process_frame(frame[0], frame[1], active_spatial);
+                pcm_ring.push_back(soft_limit(out_l));
+                pcm_ring.push_back(soft_limit(out_r));
+            } else {
+                for &s in &frame[..channel_count.min(8)] {
+                    pcm_ring.push_back(soft_limit(s));
+                }
+            }
         }
 
         let padding = render_client
@@ -655,6 +715,7 @@ fn run_exclusive_bridge(shared: &EngineShared) -> anyhow::Result<()> {
         } else {
             underruns += 1;
             fade_pending = true;
+            spatial_engine.reset();
             vec![0u8; needed_samples * bytes_per_sample]
         };
 
@@ -665,8 +726,13 @@ fn run_exclusive_bridge(shared: &EngineShared) -> anyhow::Result<()> {
         if last_stats.elapsed() >= Duration::from_secs(2) {
             last_stats = Instant::now();
             if let Ok(mut diagnostics) = shared.diagnostics.lock() {
+                let spatial_tag = if active_spatial == SpatialMode::Off {
+                    String::new()
+                } else {
+                    format!(" • Spatial: {}", active_spatial.display_name())
+                };
                 diagnostics.status_detail = format!(
-                    "DOĞRULANDI: Donanım kilidi aktif ({rate} Hz / {bits}-bit PCM) • underrun {underruns} • overrun {overruns} • tampon {} ms",
+                    "DOĞRULANDI: Donanım kilidi aktif ({rate} Hz / {bits}-bit PCM){spatial_tag} • underrun {underruns} • overrun {overruns} • tampon {} ms",
                     (pcm_ring.len() / channel_count).saturating_mul(1000) / rate.max(1)
                 );
             }

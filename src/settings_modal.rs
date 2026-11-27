@@ -1,8 +1,11 @@
 use crate::NocturneApp;
 use crate::audio_engine::OutputShareMode;
+#[cfg(target_os = "linux")]
+use crate::audio_engine::{LinuxBitDepth, LinuxSampleRate};
 use crate::i18n::{LanguageSetting, text};
 use crate::icons::lucide_icon;
-use crate::integrations::UpdateCheckState;
+use crate::integrations::{LastFmAuthStatus, UpdateCheckState};
+use crate::spatial_audio::SpatialMode;
 use crate::theme::{ThemeId, ThemePalette};
 use crate::webview_bridge::AudioQuality;
 use gpui::{
@@ -12,6 +15,29 @@ use gpui::{
 
 const EQ_FREQS: [&str; 10] = [
     "32", "64", "125", "250", "500", "1K", "2K", "4K", "8K", "16K",
+];
+
+const SPATIAL_MODES: [(SpatialMode, &str); 5] = [
+    (
+        SpatialMode::Subtle,
+        "Doğal stereo sahneyi bozmadan hafif kanal çapraz beslemesi (Crossfeed)",
+    ),
+    (
+        SpatialMode::Studio,
+        "Yakın alan referans monitörü ve dengeli oda akustiği simülasyonu",
+    ),
+    (
+        SpatialMode::FrontStage,
+        "Vokal ve enstrümanları başın içinden ön sahneye taşır (IEM önerilir)",
+    ),
+    (
+        SpatialMode::WideStage,
+        "Genişletilmiş çevresel sahne ve derinlik algısı",
+    ),
+    (
+        SpatialMode::ConcertHall,
+        "Büyük konser salonu yansımaları ve geniş akustik hacim",
+    ),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +83,7 @@ impl NocturneApp {
     ) -> impl IntoElement {
         div()
             .id("settings-modal-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(rgba(0x040408D8))
@@ -64,6 +91,9 @@ impl NocturneApp {
             .items_center()
             .justify_center()
             .p(px(24.0))
+            .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+            }))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.settings_modal_open = false;
                 cx.notify();
@@ -71,8 +101,9 @@ impl NocturneApp {
             .child(
                 div()
                     .id("settings-modal-card")
-                    .w(px(790.0))
-                    .max_h(px(690.0))
+                    .occlude()
+                    .w(px(860.0))
+                    .max_h(px(740.0))
                     .p(px(20.0))
                     .rounded(px(14.0))
                     .bg(rgb(pal.modal_bg))
@@ -81,6 +112,9 @@ impl NocturneApp {
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
+                    .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    }))
                     .on_click(cx.listener(|_, _, _, cx| {
                         cx.stop_propagation();
                     }))
@@ -89,6 +123,8 @@ impl NocturneApp {
                     .child(
                         div()
                             .id("settings-modal-scroll")
+                            .flex_1()
+                            .min_h(px(0.0))
                             .flex()
                             .flex_col()
                             .gap(px(14.0))
@@ -98,18 +134,123 @@ impl NocturneApp {
                                     .child(self.render_language_section(pal, cx))
                             })
                             .when(self.settings_tab == SettingsTab::Audio, |body| {
-                                body.child(self.render_device_section(pal, cx))
-                                    .child(self.render_wasapi_section(pal, cx))
-                                    .child(self.render_stream_quality_section(pal, cx))
+                                let body = body
+                                    .child(self.render_device_section(pal, cx))
+                                    .child(self.render_wasapi_section(pal, cx));
+                                #[cfg(target_os = "linux")]
+                                let body =
+                                    body.child(self.render_linux_output_format_section(pal, cx));
+                                body.child(self.render_stream_quality_section(pal, cx))
                             })
                             .when(self.settings_tab == SettingsTab::Equalizer, |body| {
-                                body.child(self.render_eq_section(pal, cx))
+                                body.child(self.render_spatial_section(pal, cx))
+                                    .child(self.render_eq_section(pal, cx))
                             })
                             .when(self.settings_tab == SettingsTab::Connections, |body| {
-                                body.child(self.render_discord_section(pal, cx))
-                                    .child(self.render_lastfm_section(pal, cx))
-                                    .child(self.render_update_section(pal, cx))
+                                body.child(self.render_integrations_section(pal, cx))
                             }),
+                    ),
+            )
+    }
+
+    fn render_modal_header(
+        &mut self,
+        pal: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active_rate = if self.audio_diag.sample_rate % 1000 == 0 {
+            format!("{} kHz", self.audio_diag.sample_rate / 1000)
+        } else {
+            format!("{:.1} kHz", self.audio_diag.sample_rate as f32 / 1000.0)
+        };
+        let active_mode = match self.audio_diag.active_mode {
+            // Linux'ta özel mod uygulanmıyor; başlık gerçek çıkışı gösterir.
+            OutputShareMode::Exclusive if cfg!(windows) => "Exclusive",
+            _ => "Shared",
+        };
+        // 0 = açık akış yok.
+        let active_format = if self.audio_diag.sample_rate == 0 {
+            "—".to_string()
+        } else {
+            format!("{active_rate} / {}-bit", self.audio_diag.bit_depth)
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div().flex().flex_col().gap(px(2.0)).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(lucide_icon("settings", 17.0, rgb(pal.accent_bright)))
+                        .child(
+                            div()
+                                .text_size(px(16.0))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .child(text(self.language, "Ayarlar")),
+                        ),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(pal.bg_row))
+                            .border_1()
+                            .border_color(rgb(pal.border_subtle))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(10.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(pal.text_secondary))
+                            .child(lucide_icon(
+                                "headphones",
+                                12.0,
+                                rgb(
+                                    if cfg!(windows)
+                                        && self.audio_diag.active_mode == OutputShareMode::Exclusive
+                                    {
+                                        0x34D399
+                                    } else {
+                                        pal.accent_bright
+                                    },
+                                ),
+                            ))
+                            .child(format!(
+                                "{} • {} • {}",
+                                self.audio_diag.active_device_name, active_format, active_mode
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("close-settings-modal")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(pal.bg_chip))
+                            .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.5))
+                            .text_color(rgb(pal.text_primary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_modal_open = false;
+                                cx.notify();
+                            }))
+                            .child(lucide_icon("x", 13.5, rgb(pal.text_primary)))
+                            .child(text(self.language, "Kapat")),
                     ),
             )
     }
@@ -119,543 +260,77 @@ impl NocturneApp {
         pal: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let active_tab = self.settings_tab;
         div()
-            .flex()
-            .gap(px(7.0))
-            .pb(px(10.0))
-            .border_b_1()
+            .p(px(4.0))
+            .rounded(px(10.0))
+            .bg(rgb(pal.bg_panel))
+            .border_1()
             .border_color(rgb(pal.border_subtle))
-            .children(
-                SettingsTab::ALL
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, tab)| {
-                        let selected = self.settings_tab == tab;
-                        let text_col = rgb(if selected {
-                            pal.accent_soft_text
-                        } else {
-                            pal.text_secondary
-                        });
-                        div()
-                            .id(ElementId::Name(format!("settings-tab-{index}").into()))
-                            .px(px(14.0))
-                            .py(px(7.0))
-                            .rounded(px(7.0))
-                            .bg(rgb(if selected {
-                                pal.bg_row_active
-                            } else {
-                                pal.bg_chip
-                            }))
-                            .border_1()
-                            .border_color(rgb(if selected {
-                                pal.accent
-                            } else {
-                                pal.border_subtle
-                            }))
-                            .hover(|style| style.bg(rgb(pal.bg_row_hover)))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .text_size(px(12.0))
-                            .font_weight(if selected {
-                                gpui::FontWeight::BOLD
-                            } else {
-                                gpui::FontWeight::MEDIUM
-                            })
-                            .text_color(text_col)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.settings_tab = tab;
-                                cx.notify();
-                            }))
-                            .child(lucide_icon(tab.icon_name(), 14.0, text_col))
-                            .child(text(self.language, tab.key()))
-                    }),
-            )
-    }
-
-    fn render_modal_header(
-        &mut self,
-        pal: ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        div()
             .flex()
             .items_center()
-            .justify_between()
-            .pb(px(10.0))
-            .border_b_1()
-            .border_color(rgb(pal.border_subtle))
-            .child(
+            .gap(px(5.0))
+            .children(SettingsTab::ALL.iter().enumerate().map(|(idx, &tab)| {
+                let is_active = tab == active_tab;
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(16.0))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(pal.text_primary))
-                            .child(text(
-                                self.language,
-                                "Nocturne • Görünüm, Ses & Ekolayzer Ayarları",
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(rgb(pal.text_secondary))
-                            .child(text(
-                                self.language,
-                                "GPUI temaları, çıkış donanımı, WASAPI, 10-bant EQ ve bağlantılar",
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .id("close-settings-modal")
+                    .id(ElementId::Name(format!("settings-tab-{idx}").into()))
+                    .flex_1()
                     .px(px(10.0))
-                    .py(px(6.0))
+                    .py(px(7.0))
                     .rounded(px(7.0))
-                    .bg(rgb(pal.bg_chip))
-                    .hover(|s| s.bg(rgb(pal.accent)))
+                    .bg(if is_active {
+                        rgb(pal.bg_row_active)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .border_1()
+                    .border_color(if is_active {
+                        rgb(pal.accent)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .hover(|s| {
+                        if is_active {
+                            s
+                        } else {
+                            s.bg(rgb(pal.bg_chip_hover))
+                        }
+                    })
                     .cursor_pointer()
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
-                    .text_size(px(11.5))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(pal.text_primary))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings_modal_open = false;
+                    .justify_center()
+                    .gap(px(6.0))
+                    .text_size(px(12.0))
+                    .font_weight(if is_active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
+                    .text_color(if is_active {
+                        rgb(pal.text_primary)
+                    } else {
+                        rgb(pal.text_secondary)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings_tab = tab;
+                        this.preset_name_focused = false;
+                        if tab == SettingsTab::Audio {
+                            Self::spawn_device_scan(this.bg_tx.clone());
+                        }
                         cx.notify();
                     }))
-                    .child(lucide_icon("x", 14.0, rgb(pal.text_primary)))
-                    .child("ESC"),
-            )
-    }
-
-    fn render_discord_section(
-        &mut self,
-        pal: ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let enabled = self.discord_rpc.is_enabled();
-        let connected = self.discord_rpc.is_connected();
-
-        let status_label = if !enabled {
-            text(self.language, "Devre dışı")
-        } else if connected {
-            text(self.language, "Discord'a bağlı")
-        } else {
-            text(self.language, "Discord istemcisi bekleniyor...")
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(7.0))
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgb(pal.accent_soft_text))
-                    .child("Discord Rich Presence"),
-            )
-            .child(
-                div()
-                    .id("toggle-discord-rpc")
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(pal.bg_row))
-                    .border_1()
-                    .border_color(if enabled {
-                        rgb(pal.accent)
-                    } else {
-                        rgb(pal.border_subtle)
-                    })
-                    .hover(|s| s.bg(rgb(pal.bg_row_hover)))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_discord_rpc();
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(pal.text_primary))
-                                    .child(text(
-                                        self.language,
-                                        "Dinlediğin şarkıyı Discord profilinde göster",
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(if connected && enabled {
-                                        rgb(0x6EE7B7)
-                                    } else {
-                                        rgb(pal.text_secondary)
-                                    })
-                                    .child(status_label),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(36.0))
-                            .h(px(20.0))
-                            .rounded(px(10.0))
-                            .px(px(2.5))
-                            .bg(if enabled {
-                                rgb(pal.accent)
-                            } else {
-                                rgb(pal.bg_chip)
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .when(!enabled, |sw| sw.justify_start())
-                            .child(
-                                div()
-                                    .w(px(15.0))
-                                    .h(px(15.0))
-                                    .rounded(px(7.5))
-                                    .bg(rgb(pal.text_primary)),
-                            ),
-                    ),
-            )
-    }
-
-    fn render_lastfm_section(
-        &mut self,
-        pal: ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let enabled = self.lastfm.is_enabled();
-        let username = self.lastfm.username();
-        let is_logged_in = username.is_some();
-        let status_msg = self.lastfm.status_message();
-
-        if !is_logged_in {
-            self.lastfm.prefetch_auth_token();
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgb(pal.accent_soft_text))
-                    .child("Last.fm Scrobbling"),
-            )
-            .child(
-                div()
-                    .p(px(12.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(pal.bg_row))
-                    .border_1()
-                    .border_color(if is_logged_in && enabled {
-                        rgb(pal.accent)
-                    } else {
-                        rgb(pal.border_subtle)
-                    })
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgb(pal.text_primary))
-                                            .child(if let Some(ref user) = username {
-                                                format!(
-                                                    "{}: @{user}",
-                                                    text(self.language, "Bağlı Hesap")
-                                                )
-                                            } else {
-                                                text(self.language, "Last.fm hesabı bağlı değil")
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .text_color(rgb(pal.text_secondary))
-                                            .child(text(
-                                                self.language,
-                                                "Parçanın %50'si veya 4 dakikası dinlenince otomatik scrobble gönderilir.",
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .when(!is_logged_in, |btns| {
-                                        btns.child(
-                                            div()
-                                                .id("lastfm-start-auth")
-                                                .px(px(11.0))
-                                                .py(px(6.0))
-                                                .rounded(px(6.0))
-                                                .bg(rgb(pal.accent))
-                                                .hover(|s| s.bg(rgb(pal.accent_bright)))
-                                                .cursor_pointer()
-                                                .text_size(px(11.5))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(rgb(pal.text_primary))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.lastfm.start_auth();
-                                                    cx.notify();
-                                                }))
-                                                .child(text(self.language, "Last.fm ile Giriş Yap")),
-                                        )
-                                    })
-                                    .when(is_logged_in, |btns| {
-                                        btns.child(
-                                            div()
-                                                .id("lastfm-logout")
-                                                .px(px(10.0))
-                                                .py(px(6.0))
-                                                .rounded(px(6.0))
-                                                .bg(rgb(pal.bg_chip))
-                                                .hover(|s| s.bg(rgb(0x7F1D1D)))
-                                                .cursor_pointer()
-                                                .text_size(px(11.0))
-                                                .text_color(rgb(pal.text_secondary))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.lastfm.logout();
-                                                    cx.notify();
-                                                }))
-                                                .child(text(self.language, "Bağlantıyı Kes")),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .when_some(status_msg, |card, msg| {
-                        card.child(
-                            div()
-                                .px(px(9.0))
-                                .py(px(6.0))
-                                .rounded(px(6.0))
-                                .bg(rgb(pal.bg_root))
-                                .text_size(px(10.5))
-                                .text_color(rgb(pal.accent_bright))
-                                .child(msg),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id("toggle-lastfm-scrobble")
-                            .pt(px(8.0))
-                            .border_t_1()
-                            .border_color(rgb(pal.border_subtle))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_lastfm_enabled();
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(pal.text_primary))
-                                    .child(text(self.language, "Scrobbling & Now Playing Aktif")),
-                            )
-                            .child(
-                                div()
-                                    .w(px(36.0))
-                                    .h(px(20.0))
-                                    .rounded(px(10.0))
-                                    .px(px(2.5))
-                                    .bg(if enabled {
-                                        rgb(pal.accent)
-                                    } else {
-                                        rgb(pal.bg_chip)
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .when(!enabled, |sw| sw.justify_start())
-                                    .child(
-                                        div()
-                                            .w(px(15.0))
-                                            .h(px(15.0))
-                                            .rounded(px(7.5))
-                                            .bg(rgb(pal.text_primary)),
-                                    ),
-                            ),
-                    ),
-            )
-    }
-
-    fn render_update_section(
-        &mut self,
-        pal: ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let current_ver = self.updater.current_version();
-        let state = self.updater.state();
-
-        let (status_text, status_color, available_ver, is_checking) = match state {
-            UpdateCheckState::Idle => (
-                format!("{}: v{current_ver}", text(self.language, "Mevcut sürüm")),
-                rgb(pal.text_secondary),
-                None,
-                false,
-            ),
-            UpdateCheckState::Checking => (
-                text(self.language, "GitHub sürümleri kontrol ediliyor..."),
-                rgb(pal.accent_bright),
-                None,
-                true,
-            ),
-            UpdateCheckState::UpToDate => (
-                format!("{} (v{current_ver})", text(self.language, "Güncelsiniz")),
-                rgb(0x6EE7B7),
-                None,
-                false,
-            ),
-            UpdateCheckState::Available(info) => (
-                format!(
-                    "{}: v{} ({}: v{current_ver})",
-                    text(self.language, "Yeni sürüm hazır"),
-                    info.latest_version,
-                    text(self.language, "Mevcut")
-                ),
-                rgb(0x6EE7B7),
-                Some(info.latest_version),
-                false,
-            ),
-            UpdateCheckState::Error(err) => (err, rgb(0xFCA5A5), None, false),
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgb(pal.accent_soft_text))
-                    .child(text(self.language, "Uygulama Güncellemeleri (GitHub)")),
-            )
-            .child(
-                div()
-                    .p(px(12.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(pal.bg_row))
-                    .border_1()
-                    .border_color(if available_ver.is_some() {
-                        rgb(0x10B981)
-                    } else {
-                        rgb(pal.border_subtle)
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(pal.text_primary))
-                                    .child(format!("Nocturne v{current_ver}")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(status_color)
-                                    .child(status_text),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .when_some(available_ver, |btns, ver| {
-                                btns.child(
-                                    div()
-                                        .id("settings-download-update")
-                                        .px(px(11.0))
-                                        .py(px(6.0))
-                                        .rounded(px(6.0))
-                                        .bg(rgb(0x166534))
-                                        .hover(|s| s.bg(rgb(0x15803D)))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .text_size(px(11.5))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xECFDF5))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.updater.open_update_download();
-                                            cx.notify();
-                                        }))
-                                        .child(lucide_icon("download", 13.0, rgb(0xECFDF5)))
-                                        .child(format!("v{ver} {}", text(self.language, "İndir"))),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .id("settings-check-updates")
-                                    .px(px(11.0))
-                                    .py(px(6.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgb(pal.bg_chip))
-                                    .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(pal.text_primary))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !is_checking {
-                                            this.updater.check_now();
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(lucide_icon("refresh-cw", 12.5, rgb(pal.accent_bright)))
-                                    .child(text(self.language, "Güncellemeleri Denetle")),
-                            ),
-                    ),
-            )
+                    .child(lucide_icon(
+                        tab.icon_name(),
+                        13.5,
+                        rgb(if is_active {
+                            pal.text_primary
+                        } else {
+                            pal.text_secondary
+                        }),
+                    ))
+                    .child(text(self.language, tab.key()))
+            }))
     }
 
     fn render_theme_section(
@@ -664,59 +339,79 @@ impl NocturneApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         div()
+            .p(px(14.0))
+            .rounded(px(10.0))
+            .bg(rgb(pal.bg_panel))
+            .border_1()
+            .border_color(rgb(pal.border_subtle))
             .flex()
             .flex_col()
-            .gap(px(7.0))
+            .gap(px(10.0))
             .child(
                 div()
-                    .text_size(px(12.5))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(11.0))
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgb(pal.accent_soft_text))
-                    .child(text(self.language, "Görünüm Teması")),
+                    .text_color(rgb(pal.text_muted))
+                    .child(lucide_icon("palette", 13.0, rgb(pal.text_muted)))
+                    .child(text(self.language, "GÖRÜNÜM VE RENK TEMASI")),
             )
             .child(div().flex().flex_wrap().gap(px(8.0)).children(
-                ThemeId::ALL.iter().enumerate().map(|(idx, &t_id)| {
-                    let t_pal = t_id.palette();
-                    let is_active = self.theme_id == t_id;
+                ThemeId::ALL.iter().enumerate().map(|(i, &tid)| {
+                    let t_pal = tid.palette();
+                    let active = self.theme_id == tid;
                     div()
-                        .id(ElementId::Name(format!("theme-opt-{idx}").into()))
-                        .px(px(12.0))
+                        .id(ElementId::Name(format!("theme-opt-{i}").into()))
+                        .px(px(11.0))
                         .py(px(7.0))
                         .rounded(px(8.0))
-                        .bg(rgb(t_pal.bg_panel))
+                        .bg(if active {
+                            rgb(pal.bg_row_active)
+                        } else {
+                            rgb(pal.bg_chip)
+                        })
                         .border_1()
-                        .border_color(if is_active {
+                        .border_color(if active {
                             rgb(t_pal.accent_bright)
                         } else {
-                            rgb(t_pal.border_strong)
+                            rgb(pal.border_strong)
                         })
+                        .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
                         .cursor_pointer()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(7.0))
+                        .text_size(px(11.5))
+                        .text_color(rgb(pal.text_primary))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.theme_id = t_id;
+                            this.theme_id = tid;
                             this.save_config();
                             cx.notify();
                         }))
                         .child(
                             div()
-                                .w(px(11.0))
-                                .h(px(11.0))
-                                .rounded(px(5.5))
-                                .bg(rgb(t_pal.accent_bright)),
+                                .w(px(34.0))
+                                .h(px(24.0))
+                                .rounded(px(5.0))
+                                .bg(rgb(t_pal.bg_root))
+                                .border_1()
+                                .border_color(rgb(t_pal.border_strong))
+                                .flex()
+                                .flex_col()
+                                .justify_between()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .w(px(12.0))
+                                        .h(px(12.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(t_pal.accent_bright)),
+                                )
+                                .child(div().w_full().h(px(5.0)).bg(rgb(t_pal.accent))),
                         )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .font_weight(if is_active {
-                                    gpui::FontWeight::BOLD
-                                } else {
-                                    gpui::FontWeight::NORMAL
-                                })
-                                .text_color(rgb(t_pal.text_primary))
-                                .child(t_id.full_name()),
-                        )
+                        .child(tid.label())
                 }),
             ))
     }
@@ -727,60 +422,532 @@ impl NocturneApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         div()
+            .p(px(14.0))
+            .rounded(px(10.0))
+            .bg(rgb(pal.bg_panel))
+            .border_1()
+            .border_color(rgb(pal.border_subtle))
             .flex()
             .flex_col()
-            .gap(px(7.0))
+            .gap(px(10.0))
             .child(
                 div()
-                    .text_size(px(12.5))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgb(pal.accent_soft_text))
-                    .child(text(self.language, "Dil")),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(pal.text_muted))
+                            .child(lucide_icon("languages", 13.0, rgb(pal.text_muted)))
+                            .child(text(self.language, "UYGULAMA DİLİ")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(pal.text_secondary))
+                            .child(text(self.language, self.language.label())),
+                    ),
             )
+            .child(div().flex().flex_wrap().gap(px(7.0)).children(
+                LanguageSetting::ALL.iter().enumerate().map(|(i, &lang)| {
+                    let active = self.language == lang;
+                    div()
+                        .id(ElementId::Name(format!("lang-opt-{i}").into()))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(7.0))
+                        .bg(if active {
+                            rgb(pal.bg_row_active)
+                        } else {
+                            rgb(pal.bg_chip)
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            rgb(pal.accent_bright)
+                        } else {
+                            rgb(pal.border_strong)
+                        })
+                        .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .text_color(rgb(pal.text_primary))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.language = lang;
+                            this.save_config();
+                            cx.notify();
+                        }))
+                        .child(text(self.language, lang.label()))
+                }),
+            ))
+    }
+
+    fn render_integrations_section(
+        &mut self,
+        pal: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let discord_on = self.discord_rpc.is_enabled();
+        let discord_connected = self.discord_rpc.is_connected();
+        let lastfm_on = self.lastfm.is_enabled();
+        let lastfm_session = self.lastfm.username();
+        let lastfm_status = self.lastfm.status();
+        let lastfm_auth_pending =
+            matches!(lastfm_status, LastFmAuthStatus::WaitingForBrowserApproval);
+        let discord_status_color = if discord_connected {
+            0x22C55E
+        } else if discord_on {
+            0xF59E0B
+        } else {
+            pal.text_muted
+        };
+        let lastfm_status_color = if lastfm_session.is_some() && lastfm_on {
+            0x22C55E
+        } else if lastfm_auth_pending || matches!(lastfm_status, LastFmAuthStatus::Error(_)) {
+            0xF59E0B
+        } else {
+            pal.text_muted
+        };
+        let lastfm_status_text = match &lastfm_status {
+            LastFmAuthStatus::LoggedOut => "Bağlı değil".to_string(),
+            LastFmAuthStatus::WaitingForBrowserApproval => "Tarayıcıda onay bekleniyor".to_string(),
+            LastFmAuthStatus::LoggedIn { .. } => "Bağlı".to_string(),
+            LastFmAuthStatus::Error(error) => format!("Hata: {error}"),
+        };
+        let update_state = self.updater.state();
+        let update_status_color = match &update_state {
+            UpdateCheckState::UpToDate => 0x22C55E,
+            UpdateCheckState::Checking
+            | UpdateCheckState::Available(_)
+            | UpdateCheckState::Downloading { .. } => 0xF59E0B,
+            UpdateCheckState::Downloaded { .. } => 0x22C55E,
+            UpdateCheckState::Idle | UpdateCheckState::Error(_) => pal.text_muted,
+        };
+        let update_action_label = match &update_state {
+            UpdateCheckState::Available(info) => Some(format!(
+                "v{} {}",
+                info.latest_version,
+                text(self.language, "İndir")
+            )),
+            UpdateCheckState::Downloading { progress_pct, .. } => Some(format!(
+                "{} %{progress_pct}",
+                text(self.language, "İndiriliyor...")
+            )),
+            UpdateCheckState::Downloaded { .. } => Some(text(self.language, "Kur / Klasörde Aç")),
+            _ => None,
+        };
+
+        div()
+            .p(px(14.0))
+            .rounded(px(10.0))
+            .bg(rgb(pal.bg_panel))
+            .border_1()
+            .border_color(rgb(pal.border_subtle))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
             .child(
-                div().flex().flex_wrap().gap(px(7.0)).children(
-                    LanguageSetting::ALL
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, language)| {
-                            let selected = self.language == language;
-                            let label = if language == LanguageSetting::System {
-                                text(self.language, "Sistem (Otomatik)")
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(11.0))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(pal.text_muted))
+                    .child(lucide_icon("share-2", 13.0, rgb(pal.text_muted)))
+                    .child(text(self.language, "BAĞLANTILAR VE GÜNCELLEMELER")),
+            )
+            // Discord Rich Presence Kartı
+            .child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(pal.bg_row))
+                    .border_1()
+                    .border_color(rgb(pal.border_subtle))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal.text_primary))
+                                    .child(lucide_icon("discord", 13.5, rgb(pal.accent_bright)))
+                                    .child(
+                                        div()
+                                            .w(px(7.0))
+                                            .h(px(7.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(discord_status_color)),
+                                    )
+                                    .child(text(self.language, "Discord Rich Presence")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(pal.text_secondary))
+                                    .child(if !discord_on {
+                                        text(self.language, "Kapalı — Discord profilinde şarkı gösterilmez")
+                                    } else if discord_connected {
+                                        text(self.language, "Bağlı — Çalan şarkı Discord profilinde canlı görünüyor")
+                                    } else {
+                                        text(self.language, "Etkin — Masaüstü Discord istemcisi bekleniyor")
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-discord-rpc")
+                            .px(px(11.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(if discord_on {
+                                rgb(0x16A34A)
                             } else {
-                                language.label().to_string()
-                            };
-                            div()
-                                .id(ElementId::Name(format!("language-option-{index}").into()))
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(7.0))
-                                .bg(rgb(if selected {
-                                    pal.bg_row_active
-                                } else {
-                                    pal.bg_chip
-                                }))
-                                .border_1()
-                                .border_color(rgb(if selected {
-                                    pal.accent
-                                } else {
-                                    pal.border_subtle
-                                }))
-                                .hover(|style| style.bg(rgb(pal.bg_row_hover)))
-                                .cursor_pointer()
-                                .text_size(px(11.5))
-                                .text_color(rgb(if selected {
-                                    pal.accent_soft_text
-                                } else {
-                                    pal.text_secondary
-                                }))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.language = language;
-                                    this.save_config();
-                                    cx.notify();
-                                }))
-                                .child(label)
-                        }),
-                ),
+                                rgb(pal.bg_chip)
+                            })
+                            .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal.text_primary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_discord_rpc();
+                                cx.notify();
+                            }))
+                            .child(if discord_on {
+                                text(self.language, "Açık")
+                            } else {
+                                text(self.language, "Kapalı")
+                            }),
+                    ),
+            )
+            // Last.fm Scrobble Kartı
+            .child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(pal.bg_row))
+                    .border_1()
+                    .border_color(rgb(pal.border_subtle))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal.text_primary))
+                                    .child(lucide_icon("music", 13.0, rgb(pal.accent_bright)))
+                                    .child(
+                                        div()
+                                            .w(px(7.0))
+                                            .h(px(7.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(lastfm_status_color)),
+                                    )
+                                    .child("Last.fm Scrobbler"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(pal.text_secondary))
+                                    .child(if let Some(ref user) = lastfm_session {
+                                        format!("Bağlı hesap: @{user} ({lastfm_status_text})")
+                                    } else {
+                                        lastfm_status_text
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(lastfm_session.is_none() && !lastfm_auth_pending, |bar| {
+                                bar.child(
+                                    div()
+                                        .id("lastfm-connect-btn")
+                                        .px(px(10.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(pal.accent))
+                                        .hover(|s| s.bg(rgb(pal.accent_bright)))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(pal.text_primary))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.lastfm.start_auth();
+                                            cx.notify();
+                                        }))
+                                        .child(text(self.language, "Bağlan")),
+                                )
+                            })
+                            .when(lastfm_auth_pending, |bar| {
+                                bar.child(
+                                    div()
+                                        .id("lastfm-pending-indicator")
+                                        .px(px(10.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(0xD97706))
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .child(text(self.language, "Tarayıcıda onay bekleniyor")),
+                                )
+                            })
+                            .when(lastfm_session.is_some(), |bar| {
+                                bar.child(
+                                    div()
+                                        .id("lastfm-toggle-btn")
+                                        .px(px(9.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .bg(if lastfm_on {
+                                            rgb(0x16A34A)
+                                        } else {
+                                            rgb(pal.bg_chip)
+                                        })
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(pal.text_primary))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_lastfm_enabled();
+                                            cx.notify();
+                                        }))
+                                        .child(if lastfm_on {
+                                            text(self.language, "Açık")
+                                        } else {
+                                            text(self.language, "Kapalı")
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("lastfm-disconnect-btn")
+                                        .px(px(9.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(pal.bg_chip))
+                                        .hover(|s| s.bg(rgb(0x7F1D1D)))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(pal.text_secondary))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.lastfm.logout();
+                                            cx.notify();
+                                        }))
+                                        .child(text(self.language, "Çıkış")),
+                                )
+                            }),
+                    ),
+            )
+            // GitHub Sürüm Güncelleme Kartı
+            .child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(pal.bg_row))
+                    .border_1()
+                    .border_color(rgb(pal.border_subtle))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal.text_primary))
+                                    .child(lucide_icon(
+                                        "github-update",
+                                        13.5,
+                                        rgb(pal.accent_bright),
+                                    ))
+                                    .child(
+                                        div()
+                                            .w(px(7.0))
+                                            .h(px(7.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(update_status_color)),
+                                    )
+                                    .child(format!(
+                                        "{} (v{})",
+                                        text(self.language, "Uygulama Güncellemeleri"),
+                                        self.updater.current_version()
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(pal.text_secondary))
+                                    .child(match &update_state {
+                                        UpdateCheckState::Idle => text(
+                                            self.language,
+                                            "GitHub Releases üzerinden yeni sürüm kontrolü",
+                                        ),
+                                        UpdateCheckState::Checking => {
+                                            text(self.language, "Güncellemeler denetleniyor...")
+                                        }
+                                        UpdateCheckState::UpToDate => text(
+                                            self.language,
+                                            "En güncel Nocturne sürümünü kullanıyorsun.",
+                                        ),
+                                        UpdateCheckState::Available(info) => format!(
+                                            "Yeni sürüm mevcut: v{} — İndirmek için tıkla",
+                                            info.latest_version
+                                        ),
+                                        UpdateCheckState::Downloading { progress_pct, .. } => {
+                                            format!(
+                                                "{} %{progress_pct}",
+                                                text(self.language, "İndiriliyor...")
+                                            )
+                                        }
+                                        UpdateCheckState::Downloaded { file_path, .. } => {
+                                            format!(
+                                                "{}: {}",
+                                                text(self.language, "İndirme tamamlandı"),
+                                                file_path.display()
+                                            )
+                                        }
+                                        UpdateCheckState::Error(err) => {
+                                            format!("Denetim tamamlanamadı: {err}")
+                                        }
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when_some(update_action_label, |bar, label| {
+                                bar.child(
+                                    div()
+                                        .id("modal-download-update-btn")
+                                        .px(px(10.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(0x16A34A))
+                                        .hover(|s| s.bg(rgb(0x22C55E)))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            match this.updater.state() {
+                                                UpdateCheckState::Available(_) => {
+                                                    match this.updater.download_update() {
+                                                        Ok(true) => {
+                                                            this.action_notice = Some((
+                                                                text(
+                                                                    this.language,
+                                                                    "Güncelleme indirilmeye başladı.",
+                                                                ),
+                                                                std::time::Instant::now(),
+                                                            ));
+                                                        }
+                                                        Ok(false) => {
+                                                            this.action_notice = Some((
+                                                                text(
+                                                                    this.language,
+                                                                    "İndirme dosyası bulunamadı; sürüm sayfası açıldı.",
+                                                                ),
+                                                                std::time::Instant::now(),
+                                                            ));
+                                                        }
+                                                        Err(error) => {
+                                                            this.action_notice = Some((
+                                                                format!(
+                                                                    "{} {error}",
+                                                                    text(this.language, "Hata:")
+                                                                ),
+                                                                std::time::Instant::now(),
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                                UpdateCheckState::Downloaded { .. } => {
+                                                    if !this.updater.open_downloaded_file() {
+                                                        this.action_notice = Some((
+                                                            text(
+                                                                this.language,
+                                                                "İndirilen dosya açılamadı.",
+                                                            ),
+                                                            std::time::Instant::now(),
+                                                        ));
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .when(
+                                            matches!(&update_state, UpdateCheckState::Available(_)),
+                                            |button| {
+                                                button.child(lucide_icon(
+                                                    "download",
+                                                    12.5,
+                                                    rgb(0xFFFFFF),
+                                                ))
+                                            },
+                                        )
+                                        .child(label),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("check-updates-now-btn")
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(pal.bg_chip))
+                                    .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(pal.accent_soft_text))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.updater.check_now();
+                                        cx.notify();
+                                    }))
+                                    .child(text(self.language, "Denetle")),
+                            ),
+                    ),
             )
     }
 
@@ -789,13 +956,17 @@ impl NocturneApp {
         pal: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let selected_id_clone = self.selected_device_id.clone();
-        let is_sys_def = selected_id_clone.is_none();
+        let is_default_sel = self.selected_device_id.is_none();
 
         div()
+            .p(px(14.0))
+            .rounded(px(10.0))
+            .bg(rgb(pal.bg_panel))
+            .border_1()
+            .border_color(rgb(pal.border_subtle))
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(8.0))
             .child(
                 div()
                     .flex()
@@ -803,110 +974,111 @@ impl NocturneApp {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.0))
                             .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(pal.accent_soft_text))
-                            .child(text(
-                                self.language,
-                                "1. Ses Çıkış Aygıtı (DAC / Kulaklık / Hoparlör)",
-                            )),
+                            .text_color(rgb(pal.text_muted))
+                            .child(lucide_icon("speaker", 13.0, rgb(pal.text_muted)))
+                            .child(text(self.language, "ÇIKIŞ SES AYGITI")),
                     )
                     .child(
                         div()
                             .id("refresh-audio-devices")
                             .px(px(8.0))
-                            .py(px(3.5))
+                            .py(px(3.0))
                             .rounded(px(5.0))
                             .bg(rgb(pal.bg_chip))
                             .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(px(4.0))
                             .text_size(px(10.5))
-                            .text_color(rgb(pal.accent_bright))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .text_color(rgb(pal.accent_soft_text))
+                            .on_click(cx.listener(|this, _, _, _| {
                                 Self::spawn_device_scan(this.bg_tx.clone());
-                                cx.notify();
                             }))
-                            .child(lucide_icon("refresh-cw", 12.0, rgb(pal.accent_bright)))
+                            .child(lucide_icon("refresh-cw", 11.0, rgb(pal.accent_soft_text)))
                             .child(text(self.language, "Aygıtları Yenile")),
                     ),
             )
             .child(
                 div()
-                    .text_size(px(10.5))
-                    .text_color(rgb(pal.text_secondary))
-                    .child(text(
-                        self.language,
-                        "Aygıt seçimi Exclusive çıkışta kullanılır; Shared mod Windows'un varsayılan aygıtını izler.",
-                    )),
-            )
-            .child(
-                div()
-                    .id("dev-system-default")
-                    .px(px(12.0))
+                    .id("dev-opt-default")
+                    .px(px(10.0))
                     .py(px(7.0))
-                    .rounded(px(8.0))
-                    .bg(if is_sys_def {
+                    .rounded(px(7.0))
+                    .bg(if is_default_sel {
                         rgb(pal.bg_row_active)
                     } else {
                         rgb(pal.bg_row)
                     })
                     .border_1()
-                    .border_color(if is_sys_def {
+                    .border_color(if is_default_sel {
                         rgb(pal.accent)
                     } else {
                         rgb(pal.border_subtle)
                     })
+                    .hover(|s| s.bg(rgb(pal.bg_row_hover)))
                     .cursor_pointer()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap(px(7.0))
+                    .text_size(px(12.0))
+                    .text_color(rgb(pal.text_primary))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.selected_device_id = None;
                         this.audio.set_output_device(None);
                         this.save_config();
                         cx.notify();
                     }))
+                    .child(lucide_icon("speaker", 13.5, rgb(pal.accent_bright)))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(lucide_icon("speaker", 14.0, rgb(pal.accent_bright)))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(text(
-                                        self.language,
-                                        "Windows Varsayılan Çıkış Aygıtı (Otomatik)",
-                                    )),
-                            ),
+                            .flex_1()
+                            .text_size(px(11.5))
+                            .child(text(self.language, "Sistem Varsayılan Çıkış Aygıtı")),
                     )
-                    .when(is_sys_def, |row| {
-                        row.child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(rgb(0xA7F3D0))
-                                .child(text(self.language, "Seçili")),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(if is_default_sel {
+                                rgb(pal.accent)
+                            } else {
+                                rgb(pal.bg_chip)
+                            })
+                            .text_size(px(9.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal.text_primary))
+                            .child(if is_default_sel {
+                                text(self.language, "Aktif")
+                            } else {
+                                text(self.language, "Varsayılan")
+                            }),
+                    ),
             )
-            .children(self.output_devices.iter().enumerate().map(|(idx, dev)| {
+            .children(self.output_devices.iter().enumerate().map(|(i, dev)| {
                 let dev_id = dev.id.clone();
-                let is_sel = selected_id_clone.as_deref() == Some(dev.id.as_str());
-                let label = if dev.is_default {
-                    format!("{} ({})", dev.name, text(self.language, "Sistem Varsayılanı"))
+                let is_sel = self.selected_device_id.as_deref() == Some(dev.id.as_str());
+                let icon = if dev.name.to_ascii_lowercase().contains("headphone")
+                    || dev.name.to_ascii_lowercase().contains("headset")
+                    || dev.name.to_ascii_lowercase().contains("kulak")
+                {
+                    "headphones"
+                } else if dev.name.to_ascii_lowercase().contains("dac") {
+                    "disc-3"
                 } else {
-                    dev.name.clone()
+                    "speaker"
                 };
                 div()
-                    .id(ElementId::Name(format!("out-dev-{idx}").into()))
-                    .px(px(12.0))
-                    .py(px(7.0))
-                    .rounded(px(8.0))
+                    .id(ElementId::Name(format!("dev-opt-{i}").into()))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(7.0))
                     .bg(if is_sel {
                         rgb(pal.bg_row_active)
                     } else {
@@ -918,31 +1090,45 @@ impl NocturneApp {
                     } else {
                         rgb(pal.border_subtle)
                     })
+                    .hover(|s| s.bg(rgb(pal.bg_row_hover)))
                     .cursor_pointer()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap(px(8.0))
+                    .text_size(px(11.5))
+                    .text_color(rgb(pal.text_primary))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let next_id = Some(dev_id.clone());
-                        this.selected_device_id = next_id.clone();
-                        this.audio.set_output_device(next_id);
+                        this.selected_device_id = Some(dev_id.clone());
+                        this.audio.set_output_device(Some(dev_id.clone()));
                         this.save_config();
                         cx.notify();
                     }))
+                    .child(lucide_icon(icon, 13.5, rgb(pal.accent_bright)))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(lucide_icon("headphones", 14.0, rgb(pal.text_secondary)))
-                            .child(div().text_size(px(12.0)).child(label)),
+                            .flex_1()
+                            .text_color(rgb(pal.text_primary))
+                            .child(dev.name.clone()),
                     )
-                    .when(is_sel, |row| {
+                    .when(dev.is_default || is_sel, |row| {
                         row.child(
                             div()
-                                .text_size(px(11.0))
-                                .text_color(rgb(0xA7F3D0))
-                                .child(text(self.language, "Seçili")),
+                                .px(px(7.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .bg(if is_sel {
+                                    rgb(pal.accent)
+                                } else {
+                                    rgb(pal.bg_chip)
+                                })
+                                .text_size(px(9.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(pal.text_primary))
+                                .child(if is_sel {
+                                    text(self.language, "Aktif")
+                                } else {
+                                    text(self.language, "Varsayılan")
+                                }),
                         )
                     })
             }))
@@ -953,170 +1139,287 @@ impl NocturneApp {
         pal: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let diag = self.audio_diag.clone();
-        let is_exclusive = self.share_mode == OutputShareMode::Exclusive;
-        let eq_status = if !self.eq_enabled {
-            text(self.language, "Kapalı")
-        } else if diag.eq_active {
-            text(
-                self.language,
-                "İlk parçadan itibaren ses akışına uygulanıyor",
-            )
-        } else {
-            text(self.language, "Açık, WebView2 ses zincirine bağlanıyor")
-        };
+        #[cfg(windows)]
+        let (title_text, shared_title, shared_sub, excl_title, excl_sub) = (
+            "WINDOWS WASAPI ÇIKIŞ MODU",
+            "WASAPI Shared (Önerilen)",
+            "WebView2 direkt donanım mikserine bağlanır; 10-bant EQ Web Audio üzerinde kusursuz çalışır",
+            "WASAPI Exclusive (Deneysel)",
+            "Donanım kilidi; WebView2 Loopback gecikmesi nedeniyle ses kesilebilir",
+        );
+
+        #[cfg(target_os = "linux")]
+        let (title_text, shared_title, shared_sub, excl_title, excl_sub) = (
+            "LİNUX PIPEWIRE / ALSA ÇIKIŞ MODU",
+            "PipeWire / PulseAudio Shared (Önerilen)",
+            "Doğrudan Symphonia FLAC/MP3 çözümü + Native 10-bant Biquad EQ + Spatial DSP",
+            "ALSA / PipeWire Direct",
+            "Düşük gecikmeli doğrudan donanım tamponu ve yerel DSP zinciri",
+        );
+
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let (title_text, shared_title, shared_sub, excl_title, excl_sub) = (
+            "SES ÇIKIŞ MODU",
+            "Shared (Önerilen)",
+            "Standart sistem mikseri üzerinden ses çıkışı",
+            "Exclusive",
+            "Doğrudan donanım çıkışı",
+        );
 
         div()
+            .p(px(14.0))
+            .rounded(px(10.0))
+            .bg(rgb(pal.bg_panel))
+            .border_1()
+            .border_color(rgb(pal.border_subtle))
             .flex()
             .flex_col()
-            .gap(px(7.0))
+            .gap(px(8.0))
             .child(
                 div()
-                    .text_size(px(12.5))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(11.0))
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgb(pal.accent_soft_text))
-                    .child(text(
-                        self.language,
-                        "2. WASAPI Çıkış Modu & Donanım Doğrulama",
-                    )),
+                    .text_color(rgb(pal.text_muted))
+                    .child(lucide_icon("headphones", 13.0, rgb(pal.text_muted)))
+                    .child(text(self.language, title_text)),
             )
             .child(
                 div()
                     .flex()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
                     .child(
                         div()
-                            .id("modal-wasapi-shared")
+                            .id("mode-shared-btn")
                             .flex_1()
                             .p(px(10.0))
                             .rounded(px(8.0))
-                            .bg(if !is_exclusive {
+                            .bg(if self.share_mode == OutputShareMode::Shared {
                                 rgb(pal.bg_row_active)
                             } else {
                                 rgb(pal.bg_row)
                             })
                             .border_1()
-                            .border_color(if !is_exclusive {
+                            .border_color(if self.share_mode == OutputShareMode::Shared {
                                 rgb(pal.accent)
                             } else {
                                 rgb(pal.border_subtle)
                             })
                             .cursor_pointer()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.share_mode = OutputShareMode::Shared;
                                 this.audio.set_mode(OutputShareMode::Shared);
-                                this.save_config();
+                                this.sync_eq();
                                 cx.notify();
                             }))
                             .child(
                                 div()
                                     .text_size(px(12.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(text(self.language, "WASAPI Shared")),
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child(text(self.language, shared_title)),
                             )
                             .child(
                                 div()
                                     .text_size(px(10.5))
                                     .text_color(rgb(pal.text_secondary))
-                                    .child(text(
-                                        self.language,
-                                        "Diğer uygulamalarla birlikte Windows'un varsayılan çıkışını kullanır.",
-                                    )),
+                                    .child(text(self.language, shared_sub)),
                             ),
                     )
                     .child(
                         div()
-                            .id("modal-wasapi-exclusive")
+                            .id("mode-exclusive-btn")
                             .flex_1()
                             .p(px(10.0))
                             .rounded(px(8.0))
-                            .bg(if is_exclusive {
+                            .bg(if self.share_mode == OutputShareMode::Exclusive {
                                 rgb(pal.bg_row_active)
                             } else {
                                 rgb(pal.bg_row)
                             })
                             .border_1()
-                            .border_color(if is_exclusive {
-                                rgb(0x10B981)
+                            .border_color(if self.share_mode == OutputShareMode::Exclusive {
+                                rgb(pal.accent_bright)
                             } else {
                                 rgb(pal.border_subtle)
                             })
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.share_mode = OutputShareMode::Exclusive;
+                                this.audio.set_mode(OutputShareMode::Exclusive);
+                                this.sync_eq();
+                                cx.notify();
+                            }))
                             .child(
                                 div()
                                     .text_size(px(12.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(text(self.language, "WASAPI Exclusive (Özel çıkış)")),
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child(text(self.language, excl_title)),
                             )
                             .child(
                                 div()
                                     .text_size(px(10.5))
                                     .text_color(rgb(pal.text_secondary))
-                                    .child(text(
-                                        self.language,
-                                        "WebView2 ses kaynağı bu modu desteklemediği için şu an kullanılamıyor.",
-                                    )),
+                                    .child(text(self.language, excl_sub)),
                             ),
+                    ),
+            )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn render_linux_output_format_section(
+        &mut self,
+        pal: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active_sr = self.linux_sample_rate;
+        let active_bits = self.linux_bit_depth;
+
+        div()
+            .p(px(14.0))
+            .rounded(px(10.0))
+            .bg(rgb(pal.bg_panel))
+            .border_1()
+            .border_color(rgb(pal.border_subtle))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(pal.text_muted))
+                            .child(lucide_icon("sliders-horizontal", 13.0, rgb(pal.text_muted)))
+                            .child(text(self.language, "PIPEWIRE / ALSA ÇIKIŞ FORMATI")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(pal.accent_bright))
+                            .child(format!(
+                                "{}: {} Hz / {}-bit",
+                                text(self.language, "Aktif"),
+                                self.audio_diag.sample_rate,
+                                self.audio_diag.bit_depth
+                            )),
                     ),
             )
             .child(
                 div()
-                    .p(px(9.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(pal.bg_root))
-                    .border_1()
-                    .border_color(if diag.exclusive_verified {
-                        rgb(0x10B981)
-                    } else {
-                        rgb(pal.border_subtle)
-                    })
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(6.0))
                     .child(
                         div()
                             .text_size(px(11.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(if diag.exclusive_verified {
-                                rgb(0x6EE7B7)
-                            } else {
-                                rgb(pal.accent_bright)
-                            })
-                            .child(format!(
-                                "{}: {} • {} Hz / {}-bit / {} {}",
-                                text(self.language, "Aktif Donanım"),
-                                if diag.active_device_name == "Varsayılan Çıkış Aygıtı" {
-                                    text(self.language, "Windows Varsayılan Çıkış Aygıtı (Otomatik)")
-                                } else {
-                                    diag.active_device_name
-                                },
-                                diag.sample_rate,
-                                diag.bit_depth,
-                                diag.channels,
-                                text(self.language, "Kanal")
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
                             .text_color(rgb(pal.text_secondary))
-                            .child(diag.status_detail),
+                            .child(text(self.language, "Örnekleme Hızı (Sample Rate)")),
                     )
+                    .child(div().flex().flex_wrap().gap(px(6.0)).children(
+                        LinuxSampleRate::ALL.iter().enumerate().map(|(i, &sr)| {
+                            let is_sel = active_sr == sr;
+                            div()
+                                .id(ElementId::Name(format!("linux-sr-{i}").into()))
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(7.0))
+                                .bg(if is_sel {
+                                    rgb(pal.bg_row_active)
+                                } else {
+                                    rgb(pal.bg_row)
+                                })
+                                .border_1()
+                                .border_color(if is_sel {
+                                    rgb(pal.accent)
+                                } else {
+                                    rgb(pal.border_subtle)
+                                })
+                                .hover(|s| s.bg(rgb(pal.bg_row_hover)))
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .font_weight(if is_sel {
+                                    gpui::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui::FontWeight::NORMAL
+                                })
+                                .text_color(if is_sel {
+                                    rgb(pal.accent_soft_text)
+                                } else {
+                                    rgb(pal.text_primary)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.linux_sample_rate = sr;
+                                    this.audio.set_output_format(sr, this.linux_bit_depth);
+                                    this.save_config();
+                                    cx.notify();
+                                }))
+                                .child(text(self.language, sr.label()))
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .text_color(if diag.eq_active {
-                                rgb(0x6EE7B7)
-                            } else {
-                                rgb(pal.text_secondary)
-                            })
-                            .child(format!("{}: {eq_status}", text(self.language, "Ekolayzer"))),
-                    ),
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal.text_secondary))
+                            .child(text(self.language, "Bit Derinliği (Bit Depth)")),
+                    )
+                    .child(div().flex().flex_wrap().gap(px(6.0)).children(
+                        LinuxBitDepth::ALL.iter().enumerate().map(|(i, &bd)| {
+                            let is_sel = active_bits == bd;
+                            div()
+                                .id(ElementId::Name(format!("linux-bd-{i}").into()))
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(7.0))
+                                .bg(if is_sel {
+                                    rgb(pal.bg_row_active)
+                                } else {
+                                    rgb(pal.bg_row)
+                                })
+                                .border_1()
+                                .border_color(if is_sel {
+                                    rgb(pal.accent)
+                                } else {
+                                    rgb(pal.border_subtle)
+                                })
+                                .hover(|s| s.bg(rgb(pal.bg_row_hover)))
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .font_weight(if is_sel {
+                                    gpui::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui::FontWeight::NORMAL
+                                })
+                                .text_color(if is_sel {
+                                    rgb(pal.accent_soft_text)
+                                } else {
+                                    rgb(pal.text_primary)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.linux_bit_depth = bd;
+                                    this.audio.set_output_format(this.linux_sample_rate, bd);
+                                    this.save_config();
+                                    cx.notify();
+                                }))
+                                .child(text(self.language, bd.label()))
+                        }),
+                    )),
             )
     }
 
@@ -1125,41 +1428,64 @@ impl NocturneApp {
         pal: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let current_quality = self.audio_quality;
-        let normalize = self.normalize_volume;
+        let active_q = self.audio_quality;
+        let norm_on = self.normalize_volume;
 
         div()
+            .p(px(14.0))
+            .rounded(px(10.0))
+            .bg(rgb(pal.bg_panel))
+            .border_1()
+            .border_color(rgb(pal.border_subtle))
             .flex()
             .flex_col()
-            .gap(px(7.0))
+            .gap(px(10.0))
             .child(
                 div()
-                    .text_size(px(12.5))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgb(pal.accent_soft_text))
-                    .child(text(
-                        self.language,
-                        "3. Ses Kalitesi & Akış Çözünürlüğü (Deezer)",
-                    )),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(pal.text_muted))
+                            .child(lucide_icon("radio", 13.0, rgb(pal.text_muted)))
+                            .child(text(self.language, "DEEZER AKIŞ KALİTESİ")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(pal.accent_bright))
+                            .child(format!(
+                                "{} • {}",
+                                text(self.language, active_q.badge()),
+                                text(self.language, &self.audio_diag.badge)
+                            )),
+                    ),
             )
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap(px(8.0))
-                    .children(AudioQuality::ALL.into_iter().enumerate().map(|(idx, q)| {
-                        let is_selected = current_quality == q;
+                    .children(AudioQuality::ALL.iter().enumerate().map(|(i, &q)| {
+                        let is_sel = active_q == q;
                         div()
-                            .id(ElementId::Name(format!("stream-quality-{idx}").into()))
-                            .flex_1()
-                            .p(px(10.0))
-                            .rounded(px(8.0))
-                            .bg(if is_selected {
+                            .id(ElementId::Name(format!("stream-quality-{i}").into()))
+                            .w(px(350.0))
+                            .p(px(12.0))
+                            .rounded(px(9.0))
+                            .bg(if is_sel {
                                 rgb(pal.bg_row_active)
                             } else {
                                 rgb(pal.bg_row)
                             })
                             .border_1()
-                            .border_color(if is_selected {
+                            .border_color(if is_sel {
                                 rgb(pal.accent)
                             } else {
                                 rgb(pal.border_subtle)
@@ -1168,11 +1494,19 @@ impl NocturneApp {
                             .cursor_pointer()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(3.0))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.audio_quality = q;
-                                this.engine
-                                    .set_audio_quality(this.audio_quality, this.normalize_volume);
+                                #[cfg(target_os = "linux")]
+                                if q == AudioQuality::Master {
+                                    this.linux_sample_rate = LinuxSampleRate::Hz192000;
+                                    this.linux_bit_depth = LinuxBitDepth::Bit24;
+                                    this.audio.set_output_format(
+                                        LinuxSampleRate::Hz192000,
+                                        LinuxBitDepth::Bit24,
+                                    );
+                                }
+                                this.engine.set_audio_quality(q, this.normalize_volume);
                                 this.save_config();
                                 cx.notify();
                             }))
@@ -1183,68 +1517,47 @@ impl NocturneApp {
                                     .justify_between()
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(7.0))
-                                            .child(
-                                                div()
-                                                    .w(px(12.0))
-                                                    .h(px(12.0))
-                                                    .rounded(px(6.0))
-                                                    .border_1()
-                                                    .border_color(if is_selected {
-                                                        rgb(pal.accent_bright)
-                                                    } else {
-                                                        rgb(pal.text_muted)
-                                                    })
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .when(is_selected, |dot| {
-                                                        dot.child(
-                                                            div()
-                                                                .w(px(6.0))
-                                                                .h(px(6.0))
-                                                                .rounded(px(3.0))
-                                                                .bg(rgb(pal.accent_bright)),
-                                                        )
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.0))
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(if is_selected {
-                                                        rgb(pal.accent_soft_text)
-                                                    } else {
-                                                        rgb(pal.text_primary)
-                                                    })
-                                                    .child(text(self.language, q.title())),
-                                            ),
-                                    ),
+                                            .text_size(px(12.0))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(if is_sel {
+                                                rgb(pal.accent_soft_text)
+                                            } else {
+                                                rgb(pal.text_primary)
+                                            })
+                                            .child(text(self.language, q.title())),
+                                    )
+                                    .child(lucide_icon(
+                                        if is_sel { "check-circle-2" } else { "circle" },
+                                        13.0,
+                                        rgb(if is_sel {
+                                            pal.accent_bright
+                                        } else {
+                                            pal.text_muted
+                                        }),
+                                    )),
                             )
                             .child(
                                 div()
-                                    .pl(px(19.0))
-                                    .text_size(px(10.5))
-                                    .text_color(if is_selected {
-                                        rgb(pal.accent_bright)
-                                    } else {
-                                        rgb(pal.text_secondary)
-                                    })
+                                    .text_size(px(11.0))
+                                    .line_height(px(15.0))
+                                    .text_color(rgb(pal.text_secondary))
                                     .child(text(self.language, q.subtitle())),
                             )
                     })),
             )
             .child(
                 div()
-                    .id("toggle-volume-normalize")
-                    .px(px(12.0))
+                    .id("normalize-volume-toggle")
+                    .px(px(10.0))
                     .py(px(8.0))
                     .rounded(px(8.0))
-                    .bg(rgb(pal.bg_row))
+                    .bg(if norm_on {
+                        rgb(pal.bg_row_active)
+                    } else {
+                        rgb(pal.bg_row)
+                    })
                     .border_1()
-                    .border_color(if normalize {
+                    .border_color(if norm_on {
                         rgb(pal.accent)
                     } else {
                         rgb(pal.border_subtle)
@@ -1254,7 +1567,6 @@ impl NocturneApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(12.0))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.normalize_volume = !this.normalize_volume;
                         this.engine
@@ -1272,7 +1584,7 @@ impl NocturneApp {
                                     .text_size(px(12.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(pal.text_primary))
-                                    .child(text(self.language, "Sesi dengele")),
+                                    .child(text(self.language, "Ses Seviyesini Normalize Et")),
                             )
                             .child(
                                 div()
@@ -1280,44 +1592,58 @@ impl NocturneApp {
                                     .text_color(rgb(pal.text_secondary))
                                     .child(text(
                                         self.language,
-                                        "Ses düzeyini aynı seviyeyi koruyacak şekilde ayarlar (Hi-Fi için kapalı önerilir).",
+                                        "Parçalar arasındaki ani ses yüksekliği farklarını dengeler",
                                     )),
                             ),
                     )
                     .child(
                         div()
-                            .w(px(36.0))
-                            .h(px(20.0))
-                            .rounded(px(10.0))
-                            .px(px(2.5))
-                            .bg(if normalize {
-                                rgb(pal.accent)
+                            .w(px(38.0))
+                            .h(px(22.0))
+                            .px(px(3.0))
+                            .rounded(px(11.0))
+                            .bg(if norm_on {
+                                rgb(0x16A34A)
                             } else {
-                                rgb(pal.bg_chip)
+                                rgb(pal.bg_chip_hover)
                             })
                             .flex()
                             .items_center()
-                            .justify_end()
-                            .when(!normalize, |sw| sw.justify_start())
+                            .justify_start()
+                            .when(norm_on, |track| track.justify_end())
                             .child(
                                 div()
-                                    .w(px(15.0))
-                                    .h(px(15.0))
-                                    .rounded(px(7.5))
+                                    .w(px(16.0))
+                                    .h(px(16.0))
+                                    .rounded(px(8.0))
                                     .bg(rgb(pal.text_primary)),
                             ),
                     ),
             )
     }
 
-    fn render_eq_section(&mut self, pal: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
-        let bands = self.eq_bands;
-        let eq_enabled = self.eq_enabled;
+    fn render_spatial_section(
+        &mut self,
+        pal: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let spatial_on = self.audio.is_spatial_enabled();
+        let active_mode = self.audio.spatial_mode();
+        let active_desc = SPATIAL_MODES
+            .iter()
+            .find(|(m, _)| *m == active_mode)
+            .map(|(_, d)| *d)
+            .unwrap_or("Doğal stereo sahneyi bozmadan hafif kanal çapraz beslemesi (Crossfeed)");
 
         div()
+            .p(px(14.0))
+            .rounded(px(10.0))
+            .bg(rgb(pal.bg_panel))
+            .border_1()
+            .border_color(rgb(pal.border_subtle))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(9.0))
             .child(
                 div()
                     .flex()
@@ -1327,285 +1653,135 @@ impl NocturneApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(pal.accent_soft_text))
-                                    .child(text(
-                                        self.language,
-                                        "3. 10-Bant Grafik Ekolayzer (BiQuad)",
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("modal-eq-bypass")
-                                    .px(px(9.0))
-                                    .py(px(3.0))
-                                    .rounded(px(5.0))
-                                    .bg(if eq_enabled {
-                                        rgb(0x166534)
-                                    } else {
-                                        rgb(pal.bg_chip)
-                                    })
-                                    .cursor_pointer()
-                                    .text_size(px(10.5))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.eq_enabled = !this.eq_enabled;
-                                        this.sync_eq();
-                                        cx.notify();
-                                    }))
-                                    .child(text(
-                                        self.language,
-                                        if eq_enabled {
-                                            "EQ Aktif"
-                                        } else {
-                                            "Kapalı (Bypass)"
-                                        },
-                                    )),
-                            ),
+                            .gap(px(6.0))
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(pal.text_muted))
+                            .child(lucide_icon("orbit", 13.0, rgb(pal.text_muted)))
+                            .child(text(
+                                self.language,
+                                "UZAMSAL SES & HRTF KULAKLIK SAHNESİ",
+                            )),
                     )
                     .child(
                         div()
-                            .flex()
-                            .gap(px(6.0))
-                            .child(Self::preset_chip("flat-btn", "Flat", [0.0; 10], pal, cx))
-                            .child(Self::preset_chip(
-                                "harman-oe-btn",
-                                "Harman Over-Ear",
-                                [3.2, 2.5, 0.8, -0.5, 0.0, 0.5, 1.5, 2.2, 1.8, 1.0],
-                                pal,
-                                cx,
-                            ))
-                            .child(Self::preset_chip(
-                                "harman-iem-btn",
-                                "Harman IEM",
-                                [4.0, 3.0, 1.0, -1.0, 0.0, 1.2, 2.5, 2.0, 1.0, 0.5],
-                                pal,
-                                cx,
-                            ))
-                            .child(Self::preset_chip(
-                                "bass-boost-btn",
-                                "Phonk / Bass",
-                                [6.0, 4.5, 2.0, 0.0, -0.5, 0.0, 1.0, 2.0, 2.5, 2.0],
-                                pal,
-                                cx,
-                            )),
-                    ),
-            )
-            .child(self.render_preamp_row(pal, cx))
-            .child(self.render_presets_section(pal, cx))
-            .child({
-                let mut band_views = Vec::with_capacity(10);
-                for (idx, gain) in bands.iter().copied().enumerate() {
-                    band_views.push(Self::render_eq_band(idx, gain, eq_enabled, pal, cx));
-                }
-                div()
-                    .flex()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .children(band_views)
-            })
-    }
-
-    fn render_eq_band(
-        idx: usize,
-        gain: f32,
-        eq_enabled: bool,
-        pal: ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let norm = ((gain + 12.0) / 24.0).clamp(0.0, 1.0);
-
-        div()
-            .flex_1()
-            .py(px(6.0))
-            .px(px(4.0))
-            .rounded(px(8.0))
-            .bg(rgb(pal.bg_row))
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(4.0))
-            .child(
-                div()
-                    .text_size(px(10.0))
-                    .text_color(rgb(pal.accent_bright))
-                    .child(format!("{:+.1}", gain)),
-            )
-            .child(
-                div()
-                    .w(px(6.0))
-                    .h(px(52.0))
-                    .rounded(px(3.0))
-                    .bg(rgb(pal.bg_chip))
-                    .flex()
-                    .items_end()
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(norm * 52.0))
-                            .rounded(px(3.0))
-                            .bg(if eq_enabled {
-                                rgb(pal.accent_bright)
+                            .id("spatial-master-toggle")
+                            .px(px(11.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(if spatial_on {
+                                rgb(0x16A34A)
                             } else {
-                                rgb(pal.text_muted)
+                                rgb(pal.bg_chip)
+                            })
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal.text_primary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let next_on = !this.audio.is_spatial_enabled();
+                                let cur_mode = this.audio.spatial_mode();
+                                let target_mode = if next_on && cur_mode == SpatialMode::Off {
+                                    SpatialMode::Studio
+                                } else {
+                                    cur_mode
+                                };
+                                this.audio.set_spatial(next_on, target_mode);
+                                this.save_config();
+                                cx.notify();
+                            }))
+                            .child(if spatial_on {
+                                text(self.language, "Açık")
+                            } else {
+                                text(self.language, "Kapalı (Bypass)")
                             }),
                     ),
             )
             .child(
                 div()
                     .flex()
-                    .gap(px(4.0))
-                    .child(
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .children(SPATIAL_MODES.iter().enumerate().map(|(i, (mode, _))| {
+                        let m = *mode;
+                        let selected = spatial_on && active_mode == m;
                         div()
-                            .id(ElementId::Name(format!("eq-down-{idx}").into()))
-                            .w(px(20.0))
-                            .h(px(20.0))
-                            .rounded(px(4.0))
-                            .bg(rgb(pal.bg_chip))
-                            .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.eq_enabled = true;
-                                this.eq_bands[idx] = (this.eq_bands[idx] - 1.0).clamp(-12.0, 12.0);
-                                this.eq_preset_name = "Custom".into();
-                                this.sync_eq();
-                                cx.notify();
-                            }))
-                            .child(lucide_icon("minus", 11.0, rgb(pal.text_primary))),
-                    )
-                    .child(
-                        div()
-                            .id(ElementId::Name(format!("eq-up-{idx}").into()))
-                            .w(px(20.0))
-                            .h(px(20.0))
-                            .rounded(px(4.0))
-                            .bg(rgb(pal.bg_chip))
-                            .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.eq_enabled = true;
-                                this.eq_bands[idx] = (this.eq_bands[idx] + 1.0).clamp(-12.0, 12.0);
-                                this.eq_preset_name = "Custom".into();
-                                this.sync_eq();
-                                cx.notify();
-                            }))
-                            .child(lucide_icon("plus", 11.0, rgb(pal.text_primary))),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(10.0))
-                    .text_color(rgb(pal.text_secondary))
-                    .child(EQ_FREQS[idx]),
-            )
-    }
-
-    fn render_preamp_row(&mut self, pal: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
-        let preamp = self.eq_preamp_db;
-        let preamp_text = format!("{preamp:+.1} dB");
-
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .px(px(10.0))
-            .py(px(7.0))
-            .rounded(px(8.0))
-            .bg(rgb(pal.bg_row))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(pal.text_primary))
-                            .child(text(self.language, "Ön Yükselteç (Preamp)")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(rgb(pal.text_secondary))
-                            .child(text(self.language, "-12.0 dB … +6.0 dB • 0.5 dB adım")),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(self.preamp_button("eq-preamp-down", "minus", -1.0, pal, cx))
-                    .child(
-                        div()
-                            .w(px(68.0))
-                            .text_size(px(12.0))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(if self.eq_enabled {
+                            .id(ElementId::Name(format!("spatial-mode-{i}").into()))
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .bg(if selected {
+                                rgb(pal.accent)
+                            } else {
+                                rgb(pal.bg_chip)
+                            })
+                            .border_1()
+                            .border_color(if selected {
                                 rgb(pal.accent_bright)
                             } else {
-                                rgb(pal.text_muted)
+                                rgb(pal.border_strong)
                             })
-                            .child(preamp_text),
-                    )
-                    .child(self.preamp_button("eq-preamp-up", "plus", 1.0, pal, cx)),
+                            .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .font_weight(if selected {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(rgb(pal.text_primary))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.audio.set_spatial(true, m);
+                                this.save_config();
+                                cx.notify();
+                            }))
+                            .child(text(self.language, m.display_name()))
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(pal.text_secondary))
+                    .child(if spatial_on {
+                        text(self.language, active_desc)
+                    } else {
+                        text(
+                            self.language,
+                            "HRTF zaman gecikmesi, akustik kafa gölgesi ve erken oda yansımaları kapalı.",
+                        )
+                    }),
             )
     }
 
-    fn preamp_button(
-        &mut self,
-        id: &'static str,
-        icon_name: &'static str,
-        direction: f32,
-        pal: ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        div()
-            .id(id)
-            .w(px(26.0))
-            .h(px(22.0))
-            .rounded(px(5.0))
-            .bg(rgb(pal.bg_chip))
-            .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.eq_enabled = true;
-                this.eq_preamp_db =
-                    crate::clamp_preamp_db(this.eq_preamp_db + direction * crate::EQ_PREAMP_STEP);
-                this.eq_preset_name = "Custom".into();
-                this.sync_eq();
-                cx.notify();
-            }))
-            .child(lucide_icon(icon_name, 13.0, rgb(pal.text_primary)))
-    }
-
-    fn render_presets_section(
-        &mut self,
-        pal: ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let presets = self.eq_presets.clone();
-        let selected_name = self.eq_preset_name.to_string();
-        let input_active = self.preset_name_focused;
-        let input_text = self.eq_preset_input.clone();
+    fn render_eq_section(&mut self, pal: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let preamp_val = self.eq_preamp_db;
+        let preamp_label = if preamp_val > 0.05 {
+            format!("+{preamp_val:.1} dB")
+        } else {
+            format!("{preamp_val:.1} dB")
+        };
+        let preset_input_empty = self.eq_preset_input.is_empty();
+        let preset_input_display = if preset_input_empty {
+            if self.preset_name_focused {
+                "|".to_string()
+            } else {
+                text(self.language, "Yeni preset adı...")
+            }
+        } else if self.preset_name_focused {
+            format!("{}|", self.eq_preset_input)
+        } else {
+            self.eq_preset_input.clone()
+        };
 
         div()
+            .p(px(14.0))
+            .rounded(px(10.0))
+            .bg(rgb(pal.bg_panel))
+            .border_1()
+            .border_color(rgb(pal.border_subtle))
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(10.0))
             .child(
                 div()
                     .flex()
@@ -1613,168 +1789,509 @@ impl NocturneApp {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.0))
                             .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(pal.accent_soft_text))
-                            .child(text(self.language, "Özel EQ Presetleri")),
+                            .text_color(rgb(pal.text_muted))
+                            .child(lucide_icon(
+                                "sliders-horizontal",
+                                13.0,
+                                rgb(pal.text_muted),
+                            ))
+                            .child(format!(
+                                "{} • {}",
+                                text(self.language, "10-BANT PARAMETRİK EQ"),
+                                self.eq_preset_name
+                            )),
                     )
                     .child(
                         div()
-                            .text_size(px(10.0))
-                            .text_color(rgb(pal.text_secondary))
-                            .child(format!("presets.json • {}", presets.len())),
-                    ),
-            )
-            .when(presets.is_empty(), |section| {
-                section.child(
-                    div()
-                        .px(px(8.0))
-                        .text_size(px(10.5))
-                        .text_color(rgb(pal.text_muted))
-                        .child(text(self.language, "Henüz kayıtlı preset yok.")),
-                )
-            })
-            .when(!presets.is_empty(), |section| {
-                section.child(div().flex().flex_wrap().gap(px(6.0)).children(
-                    presets.into_iter().enumerate().map(|(idx, preset)| {
-                        let is_selected = selected_name == preset.name;
-                        let preset_name = preset.name.clone();
-                        div()
-                            .id(ElementId::Name(format!("eq-preset-{idx}").into()))
                             .flex()
                             .items_center()
-                            .rounded(px(6.0))
-                            .bg(rgb(if is_selected {
-                                pal.bg_row_active
-                            } else {
-                                pal.bg_chip
-                            }))
-                            .border_1()
-                            .border_color(if is_selected {
-                                rgb(pal.accent)
-                            } else {
-                                rgb(pal.border_subtle)
-                            })
+                            .gap(px(7.0))
                             .child(
                                 div()
-                                    .id(ElementId::Name(format!("eq-preset-apply-{idx}").into()))
+                                    .id("eq-reset-bands")
                                     .px(px(9.0))
                                     .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(pal.bg_chip))
+                                    .border_1()
+                                    .border_color(rgb(pal.border_subtle))
+                                    .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
                                     .cursor_pointer()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(if is_selected {
-                                        pal.accent_soft_text
-                                    } else {
-                                        pal.text_primary
-                                    }))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.apply_saved_preset(idx);
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(pal.text_secondary))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.eq_bands = [0.0; 10];
+                                        this.eq_preamp_db = 0.0;
+                                        this.eq_preset_name = "Flat".into();
+                                        this.sync_eq();
                                         cx.notify();
                                     }))
-                                    .child(preset_name),
+                                    .child(text(self.language, "Tümünü Sıfırla")),
                             )
                             .child(
                                 div()
-                                    .id(ElementId::Name(format!("eq-preset-delete-{idx}").into()))
-                                    .px(px(7.0))
+                                    .id("eq-master-toggle")
+                                    .px(px(11.0))
                                     .py(px(4.0))
-                                    .rounded(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(if self.eq_enabled {
+                                        rgb(0x16A34A)
+                                    } else {
+                                        rgb(pal.bg_chip)
+                                    })
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal.text_primary))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.eq_enabled = !this.eq_enabled;
+                                        this.sync_eq();
+                                        cx.notify();
+                                    }))
+                                    .child(if self.eq_enabled {
+                                        text(self.language, "Açık")
+                                    } else {
+                                        text(self.language, "Kapalı (Bypass)")
+                                    }),
+                            ),
+                    ),
+            )
+            // Ön Kazanç (Preamp -12 dB .. +6 dB)
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(pal.bg_row))
+                    .border_1()
+                    .border_color(rgb(pal.border_subtle))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal.text_primary))
+                                    .child(text(self.language, "Ön Kazanç (Preamp)")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(pal.text_muted))
+                                    .child(text(
+                                        self.language,
+                                        "Bas yükseltmede kırpılmayı önlemek için -12 dB ile +6 dB arası ayarlanır",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("eq-preamp-down")
+                                    .w(px(26.0))
+                                    .h(px(24.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(pal.bg_chip))
+                                    .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(pal.text_primary))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.eq_preamp_db = (this.eq_preamp_db - 0.5).max(-12.0);
+                                        this.sync_eq();
+                                        cx.notify();
+                                    }))
+                                    .child("-"),
+                            )
+                            .child(
+                                div()
+                                    .id("eq-preamp-reset")
+                                    .min_w(px(64.0))
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(pal.bg_chip))
+                                    .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if preamp_val.abs() > 0.05 {
+                                        rgb(pal.accent_bright)
+                                    } else {
+                                        rgb(pal.text_secondary)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.eq_preamp_db = 0.0;
+                                        this.sync_eq();
+                                        cx.notify();
+                                    }))
+                                    .child(preamp_label),
+                            )
+                            .child(
+                                div()
+                                    .id("eq-preamp-up")
+                                    .w(px(26.0))
+                                    .h(px(24.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(pal.bg_chip))
+                                    .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(pal.text_primary))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.eq_preamp_db = (this.eq_preamp_db + 0.5).min(6.0);
+                                        this.sync_eq();
+                                        cx.notify();
+                                    }))
+                                    .child("+"),
+                            ),
+                    ),
+            )
+            // 10-Bant Sütun Kaydırıcılar
+            .child(
+                div()
+                    .h(px(176.0))
+                    .px(px(6.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(pal.bg_row))
+                    .flex()
+                    .items_end()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .children((0..10).map(|i| {
+                        let gain = self.eq_bands[i];
+                        let positive_pct = (gain.max(0.0) / 12.0).clamp(0.0, 1.0);
+                        let negative_pct = ((-gain).max(0.0) / 12.0).clamp(0.0, 1.0);
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(pal.accent_soft_text))
+                                    .child(format!("{:+.1}", gain)),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("eq-band-up-{i}").into()))
+                                    .w(px(24.0))
+                                    .h(px(18.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(pal.bg_chip))
+                                    .hover(|s| s.bg(rgb(pal.accent)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.eq_preset_name = "Custom".into();
+                                        this.eq_bands[i] = (this.eq_bands[i] + 1.0).min(12.0);
+                                        this.sync_eq();
+                                        cx.notify();
+                                    }))
+                                    .child("+"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(16.0))
+                                    .h(px(76.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(pal.bg_chip))
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(36.0))
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .justify_end()
+                                            .child(
+                                                div()
+                                                    .w(px(12.0))
+                                                    .h(gpui::relative(positive_pct))
+                                                    .rounded(px(6.0))
+                                                    .bg(rgb(pal.accent_bright)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(2.0))
+                                            .bg(rgb(pal.text_secondary)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(36.0))
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .justify_start()
+                                            .child(
+                                                div()
+                                                    .w(px(12.0))
+                                                    .h(gpui::relative(negative_pct))
+                                                    .rounded(px(6.0))
+                                                    .bg(rgb(pal.accent_bright)),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("eq-band-dn-{i}").into()))
+                                    .w(px(24.0))
+                                    .h(px(18.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(pal.bg_chip))
+                                    .hover(|s| s.bg(rgb(pal.accent)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.eq_preset_name = "Custom".into();
+                                        this.eq_bands[i] = (this.eq_bands[i] - 1.0).max(-12.0);
+                                        this.sync_eq();
+                                        cx.notify();
+                                    }))
+                                    .child("-"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(pal.text_muted))
+                                    .child(EQ_FREQS[i]),
+                            )
+                    })),
+            )
+            // Hazır Profiller + Kullanıcı Kayıtlı Presetleri
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(pal.text_muted))
+                    .child(text(self.language, "Hazır Profiller")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(self.preset_chip("Flat", [0.0; 10], pal, cx))
+                    .child(self.preset_chip(
+                        "Harman Over-Ear",
+                        [3.2, 2.5, 0.8, -0.5, 0.0, 0.5, 1.5, 2.2, 1.8, 1.0],
+                        pal,
+                        cx,
+                    ))
+                    .child(self.preset_chip(
+                        "Sub-Bass Phonk",
+                        [6.5, 5.0, 2.5, 0.0, -1.0, 0.0, 1.2, 2.0, 2.5, 1.5],
+                        pal,
+                        cx,
+                    ))
+                    .child(self.preset_chip(
+                        "Vocal & Acoustic",
+                        [-1.5, -0.5, 0.5, 1.5, 2.5, 3.0, 2.5, 1.5, 0.5, 0.0],
+                        pal,
+                        cx,
+                    ))
+                    .child(self.preset_chip(
+                        "V-Shape Club",
+                        [5.0, 3.8, 1.5, -1.5, -2.5, -1.5, 1.0, 3.0, 4.5, 4.0],
+                        pal,
+                        cx,
+                    ))
+            )
+            .when(!self.eq_presets.is_empty(), |body| {
+                body.child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(pal.text_muted))
+                        .child(text(self.language, "Kayıtlı Presetlerim")),
+                )
+                .child(
+                    div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .children(self.eq_presets.iter().enumerate().map(|(idx, preset)| {
+                        let name = preset.name.clone();
+                        let is_active = self.eq_preset_name.as_ref() == name;
+                        div()
+                            .id(ElementId::Name(format!("user-preset-{idx}").into()))
+                            .px(px(9.0))
+                            .py(px(4.5))
+                            .rounded(px(6.0))
+                            .bg(if is_active {
+                                rgb(pal.accent)
+                            } else {
+                                rgb(pal.bg_chip)
+                            })
+                            .border_1()
+                            .border_color(if is_active {
+                                rgb(pal.accent_bright)
+                            } else {
+                                rgb(pal.border_strong)
+                            })
+                            .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.0))
+                            .text_color(rgb(pal.text_primary))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.apply_saved_preset(idx);
+                                cx.notify();
+                            }))
+                            .child(name)
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("del-user-preset-{idx}").into()))
+                                    .px(px(3.0))
+                                    .rounded(px(3.0))
                                     .hover(|s| s.bg(rgb(0x7F1D1D)))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
                                         this.delete_saved_preset(idx);
                                         cx.notify();
                                     }))
-                                    .child(lucide_icon("trash-2", 11.5, rgb(pal.text_secondary))),
+                                    .child(lucide_icon("x", 11.0, rgb(pal.text_secondary))),
                             )
-                    }),
-                ))
+                    })),
+                )
             })
+            // Yeni Preset Kaydetme Çubuğu
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(7.0))
+                    .gap(px(8.0))
                     .child(
                         div()
-                            .id("eq-preset-name-input")
+                            .id("preset-name-input")
                             .flex_1()
-                            .h(px(28.0))
-                            .px(px(9.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(pal.bg_root))
+                            .h(px(30.0))
+                            .px(px(10.0))
+                            .rounded(px(7.0))
+                            .bg(rgb(pal.bg_row))
                             .border_1()
-                            .border_color(if input_active {
+                            .border_color(if self.preset_name_focused {
                                 rgb(pal.accent)
                             } else {
-                                rgb(pal.border_subtle)
+                                rgb(pal.border_strong)
                             })
                             .flex()
                             .items_center()
                             .cursor_text()
+                            .text_size(px(11.5))
+                            .text_color(if preset_input_empty {
+                                rgb(pal.text_muted)
+                            } else {
+                                rgb(pal.text_primary)
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.preset_name_focused = true;
                                 window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             }))
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(if input_text.is_empty() {
-                                        rgb(pal.text_muted)
-                                    } else {
-                                        rgb(pal.text_primary)
-                                    })
-                                    .child(if input_text.is_empty() {
-                                        text(self.language, "Preset adı yaz, Enter ile kaydet")
-                                    } else {
-                                        format!("{input_text}|")
-                                    }),
-                            ),
+                            .child(preset_input_display),
                     )
                     .child(
                         div()
-                            .id("eq-preset-save")
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
+                            .id("save-preset-btn")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
                             .bg(rgb(pal.accent))
                             .hover(|s| s.bg(rgb(pal.accent_bright)))
                             .cursor_pointer()
-                            .text_size(px(11.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.5))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal.text_primary))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.save_preset_from_input();
                                 cx.notify();
                             }))
+                            .child(lucide_icon("save", 12.5, rgb(pal.text_primary)))
                             .child(text(self.language, "Preset Kaydet")),
                     ),
             )
     }
 
     fn preset_chip(
-        id: &'static str,
-        label: &'static str,
+        &self,
+        name: &'static str,
         bands: [f32; 10],
         pal: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let active = self.eq_preset_name.as_ref() == name;
         div()
-            .id(id)
+            .id(ElementId::Name(format!("eq-preset-{name}").into()))
             .px(px(10.0))
-            .py(px(4.0))
-            .rounded(px(5.0))
-            .bg(rgb(pal.bg_chip))
-            .hover(|s| s.bg(rgb(pal.accent)))
+            .py(px(4.5))
+            .rounded(px(6.0))
+            .bg(if active {
+                rgb(pal.accent)
+            } else {
+                rgb(pal.bg_chip)
+            })
+            .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
             .cursor_pointer()
             .text_size(px(11.0))
+            .text_color(rgb(pal.text_primary))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.apply_preset(label, bands);
+                this.apply_preset(name, bands);
                 cx.notify();
             }))
-            .child(label)
+            .child(name)
     }
 }

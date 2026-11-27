@@ -1,0 +1,58 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project
+
+Nocturne is a native Deezer desktop client written in Rust (edition 2024) on top of GPUI (a pinned fork, `sonorahq/gpui`, at a fixed git rev in `Cargo.toml`). It targets Windows and Linux from one crate. It is proprietary, source-available software (see `LICENSE.md`), not open source. Code comments, log messages and many UI string keys are in Turkish.
+
+## Commands
+
+```bash
+cargo build                     # dev build (deps are built at opt-level 2, so dev runs are usable)
+cargo run --release             # run optimized
+cargo build --release --locked  # what CI runs (Windows release)
+cargo test                      # all unit tests
+cargo test parse_lrc            # run tests whose name matches a filter
+cargo test --bin nocturne lyrics::tests::<name>   # one specific test
+cargo clippy
+cargo fmt
+```
+
+Tests exist only as inline `#[cfg(test)]` modules (in `main.rs`, `lyrics.rs`, `integrations.rs`, `audio_engine_linux.rs`, `webview_bridge_linux.rs`). Some of them are Linux-only because their modules are.
+
+Linux build deps: GTK 3, WebKitGTK 4.1 dev libraries, plus GStreamer plugins (base/good/bad/ugly/libav) at runtime. Windows needs the MSVC toolchain, the VS Build Tools C++ workload and the WebView2 runtime. `.cargo/config.toml` raises the main-thread stack to 8 MB on MSVC.
+
+Packaging:
+- Windows: `.github/workflows/release.yml` runs on a `v*` tag and builds an Inno Setup installer from `installer/nocturne.iss`.
+- Linux: `installer/linux/` holds `install.sh` (`--system` for `/usr/local`, otherwise `~/.local`), `uninstall.sh` and the `.desktop` file. `dist/nocturne-linux-x86_64/` is a hand-assembled tarball layout made of these plus the release binary.
+
+## Architecture
+
+### Platform split via `#[path]` modules
+`main.rs` declares the same module name with a different source file per OS:
+- `audio_engine` → `audio_engine.rs` (Windows) / `audio_engine_linux.rs` (Linux)
+- `webview_bridge` → `webview_bridge.rs` (Windows) / `webview_bridge_linux.rs` (Linux)
+
+Both variants must expose the same public API used by `main.rs` and `settings_modal.rs` (`DeezerEngine`, `EngineEvent`, `PlaybackState`, `AudioQuality`, `UserPlaylist`, `AudioEngine`, `AudioOutputDevice`, `AudioDiagnostics`, `OutputShareMode`, …). When you change a signature on one side, change the other side too, or fall back to `#[cfg]` at the call sites. Linux-only extras (`LinuxSampleRate`, `LinuxBitDepth`, and fields in `AppConfig`/`NocturneApp`) are gated with `#[cfg(target_os = "linux")]`. Linux-only modules: `linux_auth_window`, `linux_icon`, `mpris_linux` (MPRIS over zbus).
+
+### The audio path is fundamentally different per OS
+- **Windows:** a hidden WebView2 instance (`webview2-com`) runs the real Deezer web player, which handles DRM. `audio_engine.rs` then captures that process's output with WASAPI *application loopback*, applies the 10-band biquad EQ, preamp, spatial DSP and a soft limiter, and renders to the chosen device (Shared monitor or Exclusive bridge). The worker retries in a loop and falls back from Exclusive to Shared when it fails.
+- **Linux:** a WebKitGTK webview handles the Deezer session and API (`/get_url` for media URLs). `audio_engine_linux.rs` downloads the stream itself, decrypts it (Blowfish-CBC with a per-track key derived from MD5), decodes with symphonia (FLAC/MP3), resamples, applies the DSP, and plays through cpal. Sample rate and bit depth are user-selectable. Login runs in a separate GTK window (`linux_auth_window.rs`), and the ARL and cookies persist under the data dir in `WebViewLinux/`.
+
+`spatial_audio.rs` and the biquad EQ design are shared by both engines.
+
+### UI and event loop (`main.rs`, `settings_modal.rs`)
+- `NocturneApp` is one large GPUI view that holds all app state. `settings_modal.rs` is a second `impl NocturneApp` block that renders the unified settings modal (theme, language, integrations, device/WASAPI/Linux output format, stream quality, spatial, EQ).
+- A `cx.spawn` loop ticks every ~33 ms. On each tick it calls `engine.pump()`, drains `engine.rx` (`EngineEvent`s from the webview bridge) and `bg_rx` (`BgTaskResult`s from worker threads), then calls `cx.notify()` when something changed.
+- Blocking work (Deezer public API search/browse via `reqwest::blocking`, artwork/thumbnail caching, device scans) runs on `std::thread`s that send a `BgTaskResult` back over `bg_tx`. Follow this pattern for new background work instead of blocking the render.
+- Navigation is a `BrowseRoute` history (`nav_history` / `nav_cursor`) that drives Back/Forward.
+- `AppConfig` is persisted as JSON (`config.json` in the data dir) with a debounced save (`config_save_deadline`). New fields need `#[serde(default)]` so older configs still load.
+
+### Other modules
+- `integrations.rs`: Discord Rich Presence (IPC frames), Last.fm (signed API calls, auth flow, offline scrobble queue persisted to disk) and the GitHub Releases update checker (picks a platform-specific asset). Credentials resolve in this order: `credentials.json` in the data dir, then the compile-time `option_env!("NOCTURNE_DISCORD_APP_ID" | "NOCTURNE_LASTFM_API_KEY" | "NOCTURNE_LASTFM_SHARED_SECRET")`, then the obfuscated built-in defaults. On Windows, secrets on disk are protected with DPAPI.
+- `lyrics.rs`: fetches lyrics from LRCLIB, parses LRC, finds the active line, caches to disk, and translates lyrics in parallel chunks.
+- `i18n.rs`: `text(language, key)`. **The key is the Turkish source string**, and each entry maps to a fixed 10-element array in locale order (tr, en, de, fr, es, ru, az, ar, ja, zh). To add a UI string, add a match arm with all 10 translations. A missing key falls back to the key itself.
+- `theme.rs`: `ThemeId` → `ThemePalette`.
+- `icons.rs`: every asset is embedded at compile time. A new Lucide SVG must be both placed in `assets/icons/lucide/` **and** added to the `embed_lucide!` list in `NocturneAssets::load`. Fonts are embedded in `main()` with `include_bytes!`.
+- App data (config, caches, sessions) lives under `dirs::data_local_dir()/Nocturne`.

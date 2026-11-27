@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::thread;
 use std::time::Duration;
@@ -81,6 +81,7 @@ struct LyricsTranslationInner {
 pub struct LyricsManager {
     inner: Arc<Mutex<LyricsInner>>,
     translation: Arc<Mutex<LyricsTranslationInner>>,
+    revision: Arc<AtomicU64>,
     client: reqwest::blocking::Client,
     translation_client: Arc<reqwest::blocking::Client>,
 }
@@ -121,6 +122,7 @@ impl LyricsManager {
                 state: LyricsState::Idle,
             })),
             translation: Arc::new(Mutex::new(LyricsTranslationInner::default())),
+            revision: Arc::new(AtomicU64::new(0)),
             client,
             translation_client: Arc::new(translation_client),
         }
@@ -134,12 +136,22 @@ impl LyricsManager {
         self.state()
     }
 
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    fn mark_changed(&self) {
+        self.revision.fetch_add(1, Ordering::Release);
+    }
+
     pub fn translation_snapshot(&self) -> LyricsTranslationSnapshot {
         translation_snapshot(&self.translation.lock().unwrap())
     }
 
     pub fn clear_translation_error(&self) {
-        self.translation.lock().unwrap().error = None;
+        if self.translation.lock().unwrap().error.take().is_some() {
+            self.mark_changed();
+        }
     }
 
     pub fn translate_lines(
@@ -155,10 +167,14 @@ impl LyricsManager {
             translation.lines = None;
             translation.loading = false;
             translation.error = None;
+            self.mark_changed();
         }
 
         if let Some(cached) = translation.cache.get(&cache_key) {
-            translation.lines = Some(cached.clone());
+            if translation.lines.as_ref() != Some(cached) {
+                translation.lines = Some(cached.clone());
+                self.mark_changed();
+            }
             return translation_snapshot(&translation);
         }
 
@@ -168,7 +184,10 @@ impl LyricsManager {
 
         if translation.loading || lines.is_empty() {
             if lines.is_empty() {
-                translation.lines = Some(Vec::new());
+                if translation.lines.as_ref() != Some(&Vec::new()) {
+                    translation.lines = Some(Vec::new());
+                    self.mark_changed();
+                }
             }
             return translation_snapshot(&translation);
         }
@@ -185,10 +204,12 @@ impl LyricsManager {
                 .cache
                 .insert(cache_key, empty_translation.clone());
             translation.lines = Some(empty_translation);
+            self.mark_changed();
             return translation_snapshot(&translation);
         }
 
         translation.loading = true;
+        self.mark_changed();
         let request_lines: Vec<String> = non_empty_lines
             .iter()
             .map(|(_, line)| line.clone())
@@ -224,6 +245,7 @@ impl LyricsManager {
                 }
             }
             translation.loading = false;
+            this.mark_changed();
         });
 
         translation_snapshot(&translation)
@@ -268,6 +290,7 @@ impl LyricsManager {
                 guard.state = LyricsState::NotFound {
                     track_key: key.clone(),
                 };
+                self.mark_changed();
                 return;
             }
 
@@ -277,6 +300,7 @@ impl LyricsManager {
             guard.state = LyricsState::Loading {
                 track_key: key.clone(),
             };
+            self.mark_changed();
             request_id
         };
 
@@ -290,6 +314,7 @@ impl LyricsManager {
                     } else {
                         LyricsState::Loaded(cached)
                     };
+                    self.mark_changed();
                 }
                 return;
             }
@@ -324,6 +349,7 @@ impl LyricsManager {
                     guard.state = LyricsState::NotFound { track_key: key };
                 }
             }
+            this.mark_changed();
         });
     }
 
@@ -365,7 +391,6 @@ impl LyricsManager {
             return Err(format!("LRCLIB yanıt kodu: {}", response.status().as_u16()));
         }
 
-        // Exact lookup may miss; use the single remaining request for search.
         let search_url = format!(
             "https://lrclib.net/api/search?artist_name={}&track_name={}",
             url_encode(artist),
@@ -430,9 +455,11 @@ impl LyricsManager {
                             "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={}&dt=t",
                             url_encode(target_language)
                         );
+                        let body = format!("q={}", url_encode(&query));
                         let result = match client
                             .post(url)
-                            .form(&[("q", query)])
+                            .header("Content-Type", "application/x-www-form-urlencoded")
+                            .body(body)
                             .send()
                             .map_err(|_| TRANSLATION_ERROR_MESSAGE.to_string())
                         {
@@ -579,8 +606,7 @@ fn parse_translation_response(
 #[cfg(test)]
 mod tests {
     use super::{
-        chunk_translation_lines, merge_parallel_translation_results,
-        parse_translation_response,
+        chunk_translation_lines, merge_parallel_translation_results, parse_translation_response,
     };
     use serde_json::json;
 
@@ -699,7 +725,7 @@ pub fn active_line_index(lines: &[LyricLine], position_sec: f64) -> Option<usize
     if lines.is_empty() {
         return None;
     }
-    let pos = position_sec + 0.15; // Hafif görsel öngörü payı
+    let pos = position_sec + 0.15;
     let mut active = None;
     for (idx, line) in lines.iter().enumerate() {
         if line.time_sec <= pos {
