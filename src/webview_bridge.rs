@@ -82,7 +82,7 @@ impl AudioQuality {
             Self::Standard => "MP3 • 128 kbps",
             Self::Superior => "MP3 • 320 kbps",
             Self::HiFi => "FLAC • 16-bit / 44.1 kHz",
-            Self::Master => "FLAC • 24-bit / 192 kHz çıkış",
+            Self::Master => "FLAC • 24-bit / 192 kHz hedefi",
         }
     }
 }

@@ -80,10 +80,10 @@ raw-window-handle = "0.6"
 x11rb = "0.13"
 zbus = "5"
 cpal = "0.15"
-gtk = "0.18"
-webkit2gtk = { version = "2.0.1", features = ["v2_22"] }
-java_script_core = { package = "javascriptcore-rs", version = "=1.1" }
-soup = { package = "soup3", version = "0.5" }
+gtk = "0.19"
+webkit2gtk = { version = "3.0", features = ["v2_22"] }
+java_script_core = { package = "javascriptcore-rs", version = "2.0" }
+soup = { package = "soup3", version = "0.9" }
 symphonia = { version = "0.5", default-features = false, features = ["flac", "mp3", "pcm"] }
 blowfish = "0.9"
 cbc = "0.1"

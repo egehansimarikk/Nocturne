@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Nocturne
+Comment=Native Deezer Desktop Client
+Exec=nocturne
+Icon=nocturne
+Type=Application
+Categories=AudioVideo;Audio;Music;Player;
+Keywords=music;deezer;audio;hifi;player;
+StartupWMClass=nocturne

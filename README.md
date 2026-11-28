@@ -1,6 +1,8 @@
 # NOCTURNE
 
-**Native, GPU-Accelerated Deezer Desktop Client for Windows built with Rust & GPUI.**
+**Native, GPU-Accelerated Deezer Desktop Client for Windows & Linux, built with Rust & GPUI.**
+
+**Version `0.2.2`** • [Releases](https://github.com/egehansimarikk/nocturne/releases)
 
 [🇬🇧 English](#-english) • [🇹🇷 Türkçe](#-türkçe)
 
@@ -8,63 +10,139 @@
 
 ## 🇬🇧 English
 
-Nocturne is a high-performance, audiophile-grade desktop client engineered from the ground up in Rust. By combining Zed's hardware-accelerated **GPUI** framework with native **WebView2 COM** (Widevine & PlayReady DRM), **WASAPI** audio control, and a real-time **10-Band Biquad Equalizer**, Nocturne delivers ultra-low resource usage and studio-grade playback without Electron overhead.
+Nocturne is a Deezer desktop client written from the ground up in Rust. It combines the hardware-accelerated **GPUI** framework (from Zed) with a platform-specific audio engine and a real-time **10-Band Biquad Equalizer**, without Electron.
 
-> **⚠️ Proprietary Source-Available Software:** This project is **NOT** open-source. You are permitted to clone and build the source code locally on your own personal computer for private, non-commercial use only. Redistribution of source code or compiled binaries (`.exe`) is strictly prohibited. See [LICENSE](LICENSE) for full terms.
+> **⚠️ Proprietary Source-Available Software:** This project is **NOT** open-source. You are permitted to clone and build the source code locally on your own personal computer for private, non-commercial use only. Redistribution of the source code or compiled binaries (executables, installers, packages or archives) is strictly prohibited. See [LICENSE.md](LICENSE.md) for full terms.
+
+### 🆕 What's New in v0.2.2
+
+* **Redesigned interface:** Material-style floating panels and a shared set of controls, with tonal color palettes for all five themes.
+* **Better narrow-window behavior:** The top bar and page actions become more compact, Home grids drop to two columns, long headers are truncated, and Settings and dialogs resize to fit.
+* **Draggable seek bar:** The time preview follows your pointer while you drag; playback seeks when you release.
+* **Linux audio:** A cleaner output device list, improved resampling and sample-rate switching, better device error handling, and clearer reporting of the active output device and format.
+* **Translations:** Many previously untranslated settings and dialog strings are now translated.
+* **Linux packages:** `.deb`, `.rpm` and `.tar.gz`, in addition to the Windows installer.
 
 ### ✨ Key Features
 
-* **GPU-Accelerated Native UI (GPUI):** Smooth 60+ FPS rendering with dynamic album-art ambient lighting and custom themes (*Obsidian*, *Vinyl*, *Midnight*, etc.).
-* **Audiophile Audio Engine (WASAPI & DSP):**
-  * Supports **WASAPI Shared & Exclusive** output device selection with real-time sample rate / bit-depth diagnostics.
-  * **10-Band Parametric/Graphic Equalizer** (`32 Hz` to `16 kHz`) with Preamp control, built-in audiophile curves (*Harman Over-Ear*, etc.), and custom user presets.
-  * Hi-Fi FLAC / High Quality streaming selector and volume normalization.
-* **Synced Lyrics Panel:**
-  * Time-synced LRC and plain lyrics panel with real-time active line highlighting, manual refresh, and click-to-seek line jumping.
-* **DRM-Compliant Playback Bridge:** Direct native `webview2-com` integration supporting Widevine & PlayReady DRM without external browser bloat.
-* **Social & Scrobbling Integrations:**
-  * **Discord Rich Presence:** Real-time track title, artist, album artwork, and elapsed/remaining time sync.
-  * **Last.fm Scrobbling:** Automatic *Now Playing* updates and scrobbling at 50% or 4-minute playback thresholds.
-* **Full Library & Queue Management:**
-  * Instant search with persistent search history, clipboard support (`Ctrl+V` / `Ctrl+C` / `Ctrl+X`), and paginated loading.
-  * Access Liked Tracks, Artist Top Tracks, Album Views, and full User Playlist management (create, delete, add/remove tracks).
-  * Smart playback queue with shuffle, repeat modes (`Off` / `List` / `One`), and browser-style Back/Forward navigation (including mouse navigation buttons).
-* **In-App Update Checker:** Automatic background update notifications and one-click download from official GitHub Releases.
-* **Multi-Language Support:** Automatic system language detection with Turkish and English localization.
+* **Native UI (GPUI):** GPU-accelerated rendering, ambient lighting based on album art, and five themes: *Nocturne Obsidian*, *AMOLED Pure Black*, *Midnight Nebula*, *Studio Warm Vinyl* and *Nordic Slate*.
+* **Audio & DSP:**
+  * **10-Band Equalizer** (`32 Hz` to `16 kHz`) with preamp, built-in presets (*Flat*, *Harman Over-Ear*, *Vocal & Acoustic* and more) and your own saved presets.
+  * **Spatial audio** modes: *Subtle Crossfeed*, *Studio Monitor*, *Front Stage (IEM)*, *3D Wide Stage* and *3D Concert Hall*.
+  * **Streaming quality:** MP3 128 kbps, MP3 320 kbps, FLAC 16-bit / 44.1 kHz, and a *Master / Hi-Res Output* mode that targets 24-bit / 192 kHz output from a FLAC source (upsampling, limited by your device). Available quality also depends on your Deezer account.
+  * Output device selection with sample rate and bit depth diagnostics.
+* **Synced Lyrics:** Time-synced (LRC) and plain lyrics with active line highlighting, click-to-seek, manual refresh and optional translation.
+* **Library & Queue:**
+  * Search with saved history and paginated results.
+  * Liked Tracks, artist top tracks, album views and playlist management (create, delete, add and remove tracks).
+  * Queue with shuffle, repeat (`Off` / `List` / `One`) and Back/Forward navigation, including mouse side buttons.
+* **Integrations:**
+  * **Discord Rich Presence:** Track, artist, artwork and playback time.
+  * **Last.fm:** *Now Playing* updates and scrobbling at 50% or 4 minutes, with an offline queue.
+  * **System media controls:** Windows media transport controls and Linux MPRIS.
+* **Update Checker:** Checks GitHub Releases for new versions and downloads them from within the app.
+* **10 Interface Languages:** Türkçe, English, Deutsch, Français, Español, Русский, Azərbaycanca, العربية, 日本語 and 简体中文. Follows your system language by default (falls back to English).
 
-### 📦 Installation & Personal Build (Windows)
+### 🖥️ Platform Differences
 
-* **Official Releases:** Pre-built Windows installers (`NocturneSetup-x.x.x-win-x64.exe`) are available exclusively on the official [GitHub Releases](https://github.com/egehansimarikk/nocturne/releases) page.
-* **Building From Source (Personal Use):**
+| | Windows | Linux |
+| :--- | :--- | :--- |
+| **Playback** | Deezer web player in a hidden **WebView2** instance (handles DRM) | WebKitGTK for the Deezer session; native FLAC / MP3 decoding in the app |
+| **Audio output** | **WASAPI** Shared or Exclusive | ALSA devices through CPAL |
+| **Exclusive mode** | Supported, with fallback to Shared | No separate exclusive path; uses the same stream as Shared |
+| **Output format** | Shown in diagnostics | Sample rate (Auto, 44.1–192 kHz) and bit depth (Auto, 16, 24, 32-bit float) are selectable; if the request can't be met, the active format is shown |
 
-#### Prerequisites
-1. **Windows 10 / 11** (64-bit) with **Microsoft Edge WebView2 Runtime** installed (pre-installed on Windows 11).
-2. **Rust Toolchain** (`stable-x86_64-pc-windows-msvc`) via [rustup.rs](https://rustup.rs/).
-3. **Visual Studio Build Tools 2022** with the *"Desktop development with C++"* workload and Windows 10/11 SDK.
+### 📦 Download & Install
 
-#### Building Locally
+Official builds are published only on [GitHub Releases](https://github.com/egehansimarikk/nocturne/releases). After installing, open Nocturne and click **Deezer Session** in the top bar to sign in.
+
+#### Windows 10 / 11 (64-bit)
+
+1. Download **`Nocturne-Setup-v0.2.2-win64.exe`**.
+2. Run the setup wizard to install or update Nocturne.
+
+The **Microsoft Edge WebView2 Runtime** is required (pre-installed on Windows 11).
+
+#### Linux (`x86_64`, `glibc` 2.39 or newer)
+
+For example, Ubuntu 24.04 meets this requirement; Ubuntu 22.04 and Debian 12 do not. Check your version with `ldd --version`. Run the commands below in the folder containing the download.
+
+**Debian / Ubuntu (`.deb`)**
+
+```bash
+sudo apt install ./nocturne_0.2.2_amd64.deb
+```
+
+**Fedora (`.rpm`)**
+
+```bash
+sudo dnf install ./nocturne-0.2.2-1.x86_64.rpm
+```
+
+**Other distributions (`.tar.gz`)**
+
+First install the runtime libraries with your package manager: GTK 3, WebKitGTK 4.1, libsoup 3, ALSA, libxkbcommon (including X11 support), libxcb, the Wayland client and EGL libraries, and the GStreamer plugins. Then:
+
+```bash
+tar -xzf nocturne-linux-x86_64.tar.gz
+cd nocturne-linux-x86_64
+./install.sh            # current user (~/.local)
+# ./install.sh --system # or all users (/usr/local, uses sudo)
+```
+
+A per-user install places the binary in `~/.local/bin`; make sure that directory is in your `PATH`.
+
+> **GStreamer:** For WebKitGTK media support, install the `base`, `good`, `bad`, `ugly` and `libav` plugin sets. The `.deb` and `.rpm` packages only *recommend* plugins (the `.rpm` lists just `base`, `good` and `bad-free`), so check that they are installed.
+
+> **Updating on Linux:** The in-app updater prefers the `.deb` file on every distribution. If you installed from the `.rpm` or `.tar.gz`, download the matching file from GitHub Releases instead.
+
+**Uninstall:** `sudo apt remove nocturne`, `sudo dnf remove nocturne`, or `./uninstall.sh` from the extracted archive. Your settings and cache in `~/.local/share/Nocturne` are not removed.
+
+### 🛠️ Building From Source (Personal Use)
+
+All platforms need the **stable Rust toolchain** from [rustup.rs](https://rustup.rs/) (1.92 or newer for Linux) and Git.
+
+#### Windows prerequisites
+* The `stable-x86_64-pc-windows-msvc` toolchain.
+* **Visual Studio Build Tools 2022** with the *"Desktop development with C++"* workload and a Windows 10/11 SDK.
+* **Microsoft Edge WebView2 Runtime**.
+
+#### Linux prerequisites (Ubuntu 24.04 package names)
+
+```bash
+sudo apt install build-essential pkg-config cmake git \
+  libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev \
+  libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+  libwayland-dev libfontconfig-dev libfreetype-dev \
+  gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+  gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
+```
+
+#### Build and run
+
 ```bash
 git clone https://github.com/egehansimarikk/nocturne.git
 cd nocturne
-cargo run --release
+cargo build --release --locked
+cargo run --release --locked
 ```
 
-The compiled executable will be located at `target/release/nocturne.exe` for your personal use.
+The binary is created at `target/release/nocturne.exe` on Windows and `target/release/nocturne` on Linux.
 
 ### ⌨️ Keyboard Shortcuts
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Ctrl + F` | Focus search bar |
-| `Ctrl + L` | Toggle Lyrics panel |
-| `Ctrl + V` / `C` / `X` | Paste, copy, or cut in search / modal inputs |
-| `Ctrl + Backspace` | Delete previous word in search input |
-| `Space` | Play / Pause (when search is unfocused) |
+| `Ctrl + F` | Focus the search bar |
+| `Ctrl + L` | Toggle the lyrics panel |
+| `Ctrl + V` / `C` / `X` | Paste, copy or cut in search (paste also works in the new playlist dialog) |
+| `Ctrl + Backspace` | Delete the previous word in search |
+| `Space` | Play / Pause (when not typing) |
 | `Ctrl + Left / Right` | Previous / Next track |
-| `Alt + Left / Right` | Navigate view history Back / Forward |
+| `Alt + Left / Right` | Go Back / Forward in view history |
 | `M` | Mute / Unmute |
-| `+` / `-` | Volume Up / Down |
-| `Esc` | Close active modal or unfocus search |
+| `+` / `-` | Volume up / down |
+| `Esc` | Close the active dialog or leave search |
 
 ### 📜 License & Copyright
 
@@ -72,80 +150,156 @@ The compiled executable will be located at `target/release/nocturne.exe` for you
 
 Nocturne is distributed under the **Nocturne Proprietary Source-Available License**:
 * **Allowed:** Viewing the source code and compiling (`cargo build`) locally on your own personal computer for private, non-commercial use.
-* **Prohibited:** Redistributing, uploading, hosting, or sharing the source code or compiled executables/installers, publishing modified forks, or any commercial use.
+* **Prohibited:** Redistributing, uploading, hosting or sharing the source code or compiled executables, installers or packages; publishing modified forks; or any commercial use.
 
-Read the complete [LICENSE](LICENSE) file before cloning or building.
+Read the complete [LICENSE.md](LICENSE.md) file before cloning or building.
 
 ---
 
 ## 🇹🇷 Türkçe
 
-**Rust ve GPUI ile geliştirilmiş, Windows için Yerel ve GPU Hızlandırmalı Deezer Masaüstü İstemcisi.**
+**Rust ve GPUI ile geliştirilmiş, Windows ve Linux için yerel ve GPU hızlandırmalı Deezer masaüstü istemcisi.**
 
-Nocturne, sıfırdan Rust ile mühendislik edilerek geliştirilmiş yüksek performanslı, odyofil seviyesinde bir masaüstü müzik istemcisidir. Zed'in donanım hızlandırmalı **GPUI** çatısını yerel **WebView2 COM** (Widevine & PlayReady DRM), **WASAPI** ses kontrolü ve gerçek zamanlı **10-Bant BiQuad Ekolayzer** ile birleştiren Nocturne; Electron yükü olmadan son derece düşük kaynak tüketimi ve stüdyo kalitesinde ses deneyimi sunar.
+Nocturne, sıfırdan Rust ile yazılmış bir Deezer masaüstü istemcisidir. Zed'in donanım hızlandırmalı **GPUI** çatısını platforma özel bir ses motoru ve gerçek zamanlı **10 Bantlı Biquad Ekolayzer** ile birleştirir; Electron kullanmaz.
 
-> **⚠️ Özel Mülkiyet Kaynak Kodu Açık Yazılım (Proprietary Source-Available):** Bu proje açık kaynak **DEĞİLDİR**. Kaynak kodu yalnızca kendi kişisel bilgisayarınızda özel, ticari olmayan kullanım amacıyla klonlayabilir ve derleyebilirsiniz. Kaynak kodun veya derlenmiş ikili dosyaların (`.exe`) yeniden dağıtılması kesinlikle yasaktır. Tüm koşullar için [LICENSE](LICENSE) dosyasına bakın.
+> **⚠️ Özel Mülkiyet, Kaynağı Görülebilir Yazılım (Proprietary Source-Available):** Bu proje açık kaynak **DEĞİLDİR**. Kaynak kodu yalnızca kendi kişisel bilgisayarınızda, özel ve ticari olmayan kullanım amacıyla klonlayıp derleyebilirsiniz. Kaynak kodun veya derlenmiş dosyaların (çalıştırılabilir dosyalar, kurulum sihirbazları, paketler veya arşivler) yeniden dağıtılması kesinlikle yasaktır. Tüm koşullar için [LICENSE.md](LICENSE.md) dosyasına bakın.
+
+### 🆕 v0.2.2 Yenilikleri
+
+* **Yenilenen arayüz:** Material tarzı yüzen paneller, ortak bir kontrol seti ve beş temanın tamamı için tonal renk paletleri.
+* **Dar pencerelerde daha iyi yerleşim:** Üst çubuk ve sayfa düğmeleri sadeleşir, ana sayfa ızgaraları iki sütuna iner, uzun başlıklar kısaltılır, Ayarlar ve iletişim kutuları pencereye sığar.
+* **Sürüklenebilir ilerleme çubuğu:** Sürüklerken süre önizlemesi imleci takip eder; bıraktığınızda o konuma atlanır.
+* **Linux ses:** Sadeleştirilmiş çıkış aygıtı listesi, iyileştirilmiş yeniden örnekleme ve örnekleme hızı geçişi, daha iyi aygıt hata yönetimi, etkin çıkış aygıtı ve biçiminin daha açık gösterimi.
+* **Çeviriler:** Ayarlar ve iletişim kutularında daha önce çevrilmemiş birçok metin artık çevrildi.
+* **Linux paketleri:** Windows kurulum sihirbazına ek olarak `.deb`, `.rpm` ve `.tar.gz`.
 
 ### ✨ Öne Çıkan Özellikler
 
-* **GPU Hızlandırmalı Yerel Arayüz (GPUI):** Dinamik albüm kapağı ambiyans aydınlatması ve özel temalar (*Obsidian*, *Vinyl*, *Midnight* vb.) ile akıcı 60+ FPS görüntüleme.
-* **Odyofil Ses Motoru (WASAPI & DSP):**
-  * Gerçek zamanlı örnekleme hızı (sample rate) ve bit derinliği (bit-depth) tanılaması ile **WASAPI Shared & Exclusive** çıkış aygıtı seçimi.
-  * Ön yükselteç (Preamp) kontrolü, yerleşik odyofil eğrileri (*Harman Over-Ear* vb.) ve özel kullanıcı presetleri içeren **10-Bant Parametrik/Grafik Ekolayzer** (`32 Hz` – `16 kHz`).
-  * Hi-Fi FLAC / Yüksek Kalite akış seçici ve ses seviyesi normalizasyonu.
-* **Senkronize Şarkı Sözleri Paneli:**
-  * Aktif satır vurgulaması, manuel yenileme ve satıra tıklayarak şarkıda o saniyeye atlama özellikli zaman senkronlu (LRC) / düz söz paneli.
-* **DRM Uyumlu Oynatma Köprüsü:** Harici tarayıcı şişkinliği olmadan Widevine ve PlayReady DRM destekleyen doğrudan yerel `webview2-com` entegrasyonu.
-* **Sosyal & Scrobbling Entegrasyonları:**
-  * **Discord Rich Presence:** Gerçek zamanlı şarkı adı, sanatçı, albüm kapağı ve geçen/kalan süre senkronizasyonu.
-  * **Last.fm Scrobbling:** Otomatik *Şu An Çalıyor (Now Playing)* güncellemeleri ve %50 veya 4 dakikalık dinleme eşiğinde otomatik scrobble gönderimi.
-* **Tam Kitaplık & Sıra Yönetimi:**
-  * Kalıcı arama geçmişi, pano desteği (`Ctrl+V` / `Ctrl+C` / `Ctrl+X`) ve sayfalı yükleme ile anında arama.
-  * Beğenilen Şarkılar, Sanatçının Popüler Parçaları, Albüm Görünümleri ve tam Çalma Listesi yönetimi (oluşturma, silme, şarkı ekleme/çıkarma).
-  * Karıştır (Shuffle), tekrar modları (`Kapalı` / `Liste` / `Tek`) ve fare yan tuşlarını da destekleyen tarayıcı tarzı İleri/Geri gezinme geçmişine sahip akıllı çalma sırası.
-* **Uygulama İçi Güncelleme Denetleyicisi:** Arka planda otomatik sürüm kontrolü ve resmi GitHub Releases üzerinden tek tıkla güncelleme indirme.
-* **Çoklu Dil Desteği:** Otomatik sistem dili algılama ile Türkçe ve İngilizce yerelleştirme.
+* **Yerel Arayüz (GPUI):** GPU hızlandırmalı görüntüleme, albüm kapağına göre ambiyans aydınlatması ve beş tema: *Nocturne Obsidian*, *AMOLED Pure Black*, *Midnight Nebula*, *Studio Warm Vinyl* ve *Nordic Slate*.
+* **Ses & DSP:**
+  * Ön yükselteç (preamp), yerleşik ön ayarlar (*Flat*, *Harman Over-Ear*, *Vocal & Acoustic* ve diğerleri) ve kendi kaydettiğiniz ön ayarlarla **10 Bantlı Ekolayzer** (`32 Hz` – `16 kHz`).
+  * **Uzamsal ses** modları: *Subtle Crossfeed*, *Studio Monitor*, *Front Stage (IEM)*, *3D Wide Stage* ve *3D Concert Hall*.
+  * **Akış kalitesi:** MP3 128 kbps, MP3 320 kbps, FLAC 16-bit / 44.1 kHz ve FLAC kaynaktan 24-bit / 192 kHz çıkış hedefleyen *Master / Hi-Res Çıkış* modu (üst örnekleme; aygıtınızın sınırına bağlıdır). Kullanılabilir kalite Deezer hesabınıza da bağlıdır.
+  * Örnekleme hızı ve bit derinliği bilgisiyle çıkış aygıtı seçimi.
+* **Senkronize Şarkı Sözleri:** Aktif satır vurgulaması, satıra tıklayarak atlama, manuel yenileme ve isteğe bağlı çeviri özellikli zaman senkronlu (LRC) ve düz sözler.
+* **Kitaplık & Çalma Sırası:**
+  * Kayıtlı arama geçmişi ve sayfalı sonuçlar.
+  * Beğenilen Şarkılar, sanatçının popüler parçaları, albüm görünümleri ve çalma listesi yönetimi (oluşturma, silme, şarkı ekleme ve çıkarma).
+  * Karıştırma, tekrar modları (`Kapalı` / `Liste` / `Tek`) ve fare yan tuşlarını da destekleyen İleri/Geri gezinme.
+* **Entegrasyonlar:**
+  * **Discord Rich Presence:** Şarkı, sanatçı, kapak görseli ve çalma süresi.
+  * **Last.fm:** *Şu An Çalıyor* güncellemeleri ve %50 veya 4 dakika eşiğinde, çevrimdışı kuyruk destekli scrobble.
+  * **Sistem medya kontrolleri:** Windows medya aktarım denetimleri ve Linux MPRIS.
+* **Güncelleme Denetleyicisi:** GitHub Releases üzerinden yeni sürümleri denetler ve uygulama içinden indirir.
+* **10 Arayüz Dili:** Türkçe, English, Deutsch, Français, Español, Русский, Azərbaycanca, العربية, 日本語 ve 简体中文. Varsayılan olarak sistem dilini izler (desteklenmeyen dillerde İngilizce kullanılır).
 
-### 📦 Kurulum & Kişisel Derleme (Windows)
+### 🖥️ Platform Farkları
 
-* **Resmi Sürümler:** Hazır Windows kurulum sihirbazları (`NocturneSetup-x.x.x-win-x64.exe`) yalnızca resmi [GitHub Releases](https://github.com/egehansimarikk/nocturne/releases) sayfasında yayınlanmaktadır.
-* **Kaynak Koddan Derleme (Kişisel Kullanım):**
+| | Windows | Linux |
+| :--- | :--- | :--- |
+| **Oynatma** | Gizli bir **WebView2** örneğinde Deezer web oynatıcısı (DRM'i yönetir) | Deezer oturumu için WebKitGTK; uygulama içinde yerel FLAC / MP3 çözme |
+| **Ses çıkışı** | **WASAPI** Shared veya Exclusive | CPAL üzerinden ALSA aygıtları |
+| **Exclusive mod** | Desteklenir, gerekirse Shared moda döner | Ayrı bir exclusive yol yoktur; Shared ile aynı akışı kullanır |
+| **Çıkış biçimi** | Tanılama bilgisinde gösterilir | Örnekleme hızı (Otomatik, 44.1–192 kHz) ve bit derinliği (Otomatik, 16, 24, 32-bit float) seçilebilir; istek karşılanamazsa etkin biçim gösterilir |
 
-#### Gereksinimler
-1. **Microsoft Edge WebView2 Runtime** yüklü **Windows 10 / 11** (64-bit) (Windows 11'de ön yüklü gelir).
-2. [rustup.rs](https://rustup.rs/) üzerinden **Rust Toolchain** (`stable-x86_64-pc-windows-msvc`).
-3. *"C++ ile masaüstü geliştirme (Desktop development with C++)"* iş yükü ve Windows 10/11 SDK içeren **Visual Studio Build Tools 2022**.
+### 📦 İndirme & Kurulum
 
-#### Yerel Olarak Derleme
+Resmi derlemeler yalnızca [GitHub Releases](https://github.com/egehansimarikk/nocturne/releases) sayfasında yayınlanır. Kurulumdan sonra Nocturne'ü açın ve üst çubuktaki **Deezer Oturumu** butonundan giriş yapın.
+
+#### Windows 10 / 11 (64-bit)
+
+1. **`Nocturne-Setup-v0.2.2-win64.exe`** dosyasını indirin.
+2. Kurulum sihirbazını çalıştırarak Nocturne'ü kurun veya güncelleyin.
+
+**Microsoft Edge WebView2 Runtime** gereklidir (Windows 11'de ön yüklü gelir).
+
+#### Linux (`x86_64`, `glibc` 2.39 veya üzeri)
+
+Örneğin Ubuntu 24.04 bu şartı karşılar; Ubuntu 22.04 ve Debian 12 karşılamaz. Sürümünüzü `ldd --version` ile kontrol edebilirsiniz. Aşağıdaki komutları indirdiğiniz dosyanın bulunduğu klasörde çalıştırın.
+
+**Debian / Ubuntu (`.deb`)**
+
+```bash
+sudo apt install ./nocturne_0.2.2_amd64.deb
+```
+
+**Fedora (`.rpm`)**
+
+```bash
+sudo dnf install ./nocturne-0.2.2-1.x86_64.rpm
+```
+
+**Diğer dağıtımlar (`.tar.gz`)**
+
+Önce paket yöneticinizle çalışma zamanı kitaplıklarını kurun: GTK 3, WebKitGTK 4.1, libsoup 3, ALSA, libxkbcommon (X11 desteği dahil), libxcb, Wayland istemci ve EGL kitaplıkları ile GStreamer eklentileri. Ardından:
+
+```bash
+tar -xzf nocturne-linux-x86_64.tar.gz
+cd nocturne-linux-x86_64
+./install.sh            # geçerli kullanıcı (~/.local)
+# ./install.sh --system # veya tüm kullanıcılar (/usr/local, sudo kullanır)
+```
+
+Kullanıcıya özel kurulum, programı `~/.local/bin` dizinine koyar; bu dizinin `PATH` içinde olduğundan emin olun.
+
+> **GStreamer:** WebKitGTK medya desteği için `base`, `good`, `bad`, `ugly` ve `libav` eklenti setlerini kurun. `.deb` ve `.rpm` paketleri eklentileri yalnızca *önerir* (`.rpm` sadece `base`, `good` ve `bad-free` setlerini listeler); kurulu olduklarını kontrol edin.
+
+> **Linux'ta güncelleme:** Uygulama içi güncelleyici her dağıtımda `.deb` dosyasını tercih eder. `.rpm` veya `.tar.gz` ile kurduysanız uygun dosyayı GitHub Releases sayfasından indirin.
+
+**Kaldırma:** `sudo apt remove nocturne`, `sudo dnf remove nocturne` veya açtığınız arşivdeki `./uninstall.sh`. `~/.local/share/Nocturne` içindeki ayarlarınız ve önbelleğiniz silinmez.
+
+### 🛠️ Kaynak Koddan Derleme (Kişisel Kullanım)
+
+Tüm platformlarda [rustup.rs](https://rustup.rs/) üzerinden **kararlı Rust araç zinciri** (Linux için 1.92 veya üzeri) ve Git gerekir.
+
+#### Windows gereksinimleri
+* `stable-x86_64-pc-windows-msvc` araç zinciri.
+* *"C++ ile masaüstü geliştirme (Desktop development with C++)"* iş yükü ve Windows 10/11 SDK içeren **Visual Studio Build Tools 2022**.
+* **Microsoft Edge WebView2 Runtime**.
+
+#### Linux gereksinimleri (Ubuntu 24.04 paket adları)
+
+```bash
+sudo apt install build-essential pkg-config cmake git \
+  libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev \
+  libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+  libwayland-dev libfontconfig-dev libfreetype-dev \
+  gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+  gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
+```
+
+#### Derleme ve çalıştırma
+
 ```bash
 git clone https://github.com/egehansimarikk/nocturne.git
 cd nocturne
-cargo run --release
+cargo build --release --locked
+cargo run --release --locked
 ```
 
-Derlenen çalıştırılabilir dosya kişisel kullanımınız için `target/release/nocturne.exe` konumunda oluşturulacaktır.
+Derlenen dosya Windows'ta `target/release/nocturne.exe`, Linux'ta `target/release/nocturne` konumunda oluşur.
 
 ### ⌨️ Klavye Kısayolları
 
 | Kısayol | İşlev |
 | :--- | :--- |
 | `Ctrl + F` | Arama çubuğuna odaklan |
-| `Ctrl + L` | Şarkı Sözleri panelini aç / kapat |
-| `Ctrl + V` / `C` / `X` | Arama veya pencere girişlerinde yapıştır, kopyala veya kes |
-| `Ctrl + Backspace` | Arama kutusunda önceki kelimeyi sil |
-| `Space` | Oynat / Duraklat (arama kutusu odakta değilken) |
+| `Ctrl + L` | Şarkı sözleri panelini aç / kapat |
+| `Ctrl + V` / `C` / `X` | Aramada yapıştır, kopyala veya kes (yapıştırma yeni çalma listesi penceresinde de çalışır) |
+| `Ctrl + Backspace` | Aramada önceki kelimeyi sil |
+| `Space` | Oynat / Duraklat (yazı yazmıyorken) |
 | `Ctrl + Sol / Sağ` | Önceki / Sonraki parça |
 | `Alt + Sol / Sağ` | Görünüm geçmişinde Geri / İleri git |
-| `M` | Sesi Kapat / Aç |
-| `+` / `-` | Sesi Artır / Azalt |
-| `Esc` | Açık pencereyi kapat veya arama odağından çık |
+| `M` | Sesi kapat / aç |
+| `+` / `-` | Sesi artır / azalt |
+| `Esc` | Açık pencereyi kapat veya aramadan çık |
 
 ### 📜 Lisans & Telif Hakkı
 
 **Telif Hakkı © 2026 Egehan Şımarık (`egehansimarikk`). Tüm Hakları Saklıdır.**
 
-Nocturne, **Nocturne Özel Mülkiyet Kaynak Kodu Açık Lisansı (Nocturne Proprietary Source-Available License)** altında dağıtılmaktadır:
-* **İzin Verilenler:** Kaynak kodu görüntülemek ve yalnızca kendi kişisel bilgisayarınızda özel, ticari olmayan kullanım amacıyla yerel olarak derlemek (`cargo build`).
-* **Yasak Olanlar:** Kaynak kodun veya derlenmiş çalıştırılabilir dosyaların/kurulum sihirbazlarının yeniden dağıtılması, yüklenmesi, barındırılması veya paylaşılması; değiştirilmiş çatalların (fork) yayınlanması veya herhangi bir ticari kullanım.
+Nocturne, **Nocturne Proprietary Source-Available License** (özel mülkiyet, kaynağı görülebilir lisans) altında dağıtılmaktadır:
+* **İzin Verilenler:** Kaynak kodu görüntülemek ve yalnızca kendi kişisel bilgisayarınızda, özel ve ticari olmayan kullanım amacıyla yerel olarak derlemek (`cargo build`).
+* **Yasak Olanlar:** Kaynak kodun veya derlenmiş çalıştırılabilir dosyaların, kurulum sihirbazlarının ya da paketlerin yeniden dağıtılması, yüklenmesi, barındırılması veya paylaşılması; değiştirilmiş çatalların (fork) yayınlanması ya da herhangi bir ticari kullanım.
 
-Klonlamadan veya derlemeden önce tam [LICENSE](LICENSE) dosyasını okuyun.
+Klonlamadan veya derlemeden önce [LICENSE.md](LICENSE.md) dosyasının tamamını okuyun.

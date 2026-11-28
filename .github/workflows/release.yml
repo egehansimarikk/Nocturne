@@ -1,4 +1,4 @@
-name: Build & Release Windows Installer
+name: Build & Release
 
 on:
   push:
@@ -7,20 +7,61 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Sürüm Numarası (örn: 0.2.1)'
+        description: 'Sürüm Numarası (örn: 0.2.2)'
         required: true
-        default: '0.2.1'
+        default: '0.2.2'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-installer:
+  validate:
+    name: Validate version & scripts
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract Version
+        id: ver
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="$INPUT_VERSION"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # Etiket, nocturne.iss, Cargo.toml ve Cargo.lock aynı sürümde olmalı.
+      - name: Verify Inno Setup & Cargo versions
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash installer/check-version.sh "$VERSION"
+
+      - name: Lint packaging scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          shellcheck installer/check-version.sh installer/linux/*.sh
+
+  build-windows:
+    name: Windows installer
+    needs: validate
     runs-on: windows-latest
     env:
       NOCTURNE_LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
       NOCTURNE_LASTFM_SHARED_SECRET: ${{ secrets.LASTFM_API_SECRET }}
       NOCTURNE_DISCORD_APP_ID: ${{ secrets.DISCORD_CLIENT_ID }}
+      VERSION: ${{ needs.validate.outputs.version }}
 
     steps:
       - name: Checkout repository
@@ -34,25 +75,13 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Extract Version
-        id: ver
-        shell: pwsh
-        run: |
-          if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME.StartsWith("v")) {
-            $v = $env:GITHUB_REF_NAME.Substring(1)
-          } elseif ("${{ github.event.inputs.version }}" -ne "") {
-            $v = "${{ github.event.inputs.version }}"
-          } else {
-            $v = "0.2.1"
-          }
-          echo "version=$v" >> $env:GITHUB_OUTPUT
-
       - name: Build Release Binary
         run: cargo build --release --locked
 
       - name: Compile Inno Setup Installer
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $candidates = @(
             "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
@@ -73,46 +102,165 @@ jobs:
             throw "ISCC.exe bulunamadı!"
           }
           Write-Host "Kullanılan ISCC: $iscc"
-          & $iscc "/DAppVersion=${{ steps.ver.outputs.version }}" "installer\nocturne.iss"
+          & $iscc "/DAppVersion=$env:VERSION" "installer\nocturne.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC başarısız oldu (çıkış kodu $LASTEXITCODE)" }
+
+      - name: Verify installer version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $path = "dist\Nocturne-Setup-v$env:VERSION-win64.exe"
+          if (-not (Test-Path $path)) { throw "Kurulum dosyası bulunamadı: $path" }
+          $info = (Get-Item $path).VersionInfo
+          $actual = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart)"
+          if ($actual -ne $env:VERSION) {
+            throw "Kurulum dosyasının sürümü '$actual', beklenen '$env:VERSION'"
+          }
+          Write-Host "Kurulum sürümü doğrulandı: $actual"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/Nocturne-Setup-v${{ env.VERSION }}-win64.exe
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux packages
+    needs: validate
+    # İkili, derlendiği sistemin glibc sürümünü (2.39) gerektirir.
+    runs-on: ubuntu-24.04
+    env:
+      NOCTURNE_LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+      NOCTURNE_LASTFM_SHARED_SECRET: ${{ secrets.LASTFM_API_SECRET }}
+      NOCTURNE_DISCORD_APP_ID: ${{ secrets.DISCORD_CLIENT_ID }}
+      VERSION: ${{ needs.validate.outputs.version }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev \
+            libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            libwayland-dev libfontconfig-dev libfreetype-dev \
+            dpkg-dev rpm desktop-file-utils
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Release Binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+
+      - name: Package .tar.gz, .deb and .rpm
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash installer/linux/package.sh "$VERSION"
+
+      - name: Verify .deb installs with its declared dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends "./dist/nocturne_${VERSION}_amd64.deb"
+          libs="$(ldd /usr/bin/nocturne)"
+          if grep -F 'not found' <<< "$libs"; then
+            echo "::error::Eksik paylaşımlı kitaplık var"
+            exit 1
+          fi
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            dist/nocturne-linux-x86_64.tar.gz
+            dist/nocturne_${{ env.VERSION }}_amd64.deb
+            dist/nocturne-${{ env.VERSION }}-1.x86_64.rpm
+          if-no-files-found: error
+
+  # Release yalnızca iki platform da başarıyla derlenirse yayınlanır.
+  release:
+    name: Publish GitHub Release
+    needs: [validate, build-windows, build-linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
 
       - name: Create GitHub Release & Upload Installer
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ steps.ver.outputs.version }}
-          name: Nocturne v${{ steps.ver.outputs.version }}
-          files: dist\Nocturne-Setup-v${{ steps.ver.outputs.version }}-win64.exe
+          tag_name: v${{ needs.validate.outputs.version }}
+          name: Nocturne v${{ needs.validate.outputs.version }}
+          # Etiket yoksa (elle çalıştırma) derlenen commit üzerinde oluşturulsun.
+          target_commitish: ${{ github.sha }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/Nocturne-Setup-v${{ needs.validate.outputs.version }}-win64.exe
+            dist/nocturne-linux-x86_64.tar.gz
+            dist/nocturne_${{ needs.validate.outputs.version }}_amd64.deb
+            dist/nocturne-${{ needs.validate.outputs.version }}-1.x86_64.rpm
           draft: false
           prerelease: false
           body: |
-            ## Nocturne v${{ steps.ver.outputs.version }}
+            ## Nocturne v${{ needs.validate.outputs.version }}
 
             ### 🇬🇧 English — What's New
-            - **Synced Lyrics Drawer (`Ctrl + L`):** Added a real-time time-synced (LRC) and plain lyrics panel with active line highlighting, manual refresh, and click-to-seek jumping.
-            - **Full Library & Playlist Management:** Create and delete playlists directly in-app, add or remove tracks from playlists, and toggle Loved Tracks with instant heart sync.
-            - **Artist & Album Views + History Navigation:** Clickable artist and album links with browser-style Back/Forward navigation (`Alt + Left/Right` and mouse side buttons).
-            - **Enhanced Search & Queue Controls:** Persistent search history chips, clipboard shortcuts (`Ctrl+V` / `C` / `X`), paginated search loading, shuffle/repeat modes, and queue item management.
-            - **Faster Last.fm Authentication:** Optimized the Last.fm connection and authorization flow so the login screen opens much faster than before.
-            - **Audio Engine & Volume Polish:** Smooth draggable volume slider with mute toggle (`M`), `+`/`-` volume shortcuts, and automatic EQ re-application on track changes.
+            - **Redesigned Interface:** Material-style panels, controls and per-theme color palettes, with better behaviour in narrow windows.
+            - **Draggable Seek Bar:** Preview the position while dragging and seek on release.
+            - **Linux Audio:** Cleaner output device list, plus improved resampling, sample-rate switching, error handling and output reporting.
+            - **Translations:** Filled in missing strings in settings and dialogs.
+            - **Linux Packages:** `.deb`, `.rpm` and `.tar.gz` downloads.
 
             #### Installation (Windows)
-            1. Download **`Nocturne-Setup-v${{ steps.ver.outputs.version }}-win64.exe`** from the **Assets** section below.
-            2. Run the setup wizard to install or update Nocturne (`v${{ steps.ver.outputs.version }}`).
+            1. Download **`Nocturne-Setup-v${{ needs.validate.outputs.version }}-win64.exe`** from the **Assets** section below.
+            2. Run the setup wizard to install or update Nocturne (`v${{ needs.validate.outputs.version }}`).
             3. Launch Nocturne and click **Deezer Session** in the top bar to sign in.
+
+            #### Installation (Linux, x86_64, glibc 2.39 or newer)
+            - **Debian / Ubuntu:** `sudo apt install ./nocturne_${{ needs.validate.outputs.version }}_amd64.deb`
+            - **Fedora:** `sudo dnf install ./nocturne-${{ needs.validate.outputs.version }}-1.x86_64.rpm`
+            - **Other distributions:** extract `nocturne-linux-x86_64.tar.gz` and run `./install.sh`. GTK 3, WebKitGTK 4.1 and the GStreamer plugins must already be installed.
 
             ---
 
             ### 🇹🇷 Türkçe — Yenilikler
-            - **Senkronize Şarkı Sözleri Paneli (`Ctrl + L`):** Aktif satır vurgulaması, manuel yenileme ve satıra tıklayarak şarkıda o saniyeye atlama özellikli zaman senkronlu (LRC) / düz söz paneli eklendi.
-            - **Tam Kitaplık & Çalma Listesi Yönetimi:** Uygulama içinden yeni çalma listesi oluşturma, liste silme, listeye şarkı ekleme/çıkarma ve Beğenilen Şarkılar senkronizasyonu eklendi.
-            - **Sanatçı & Albüm Görünümleri + Gezinme Geçmişi:** Tıklanabilir sanatçı/albüm bağlantıları ve fare yan tuşlarını da destekleyen İleri/Geri gezinme geçmişi (`Alt + Sol/Sağ`) eklendi.
-            - **Gelişmiş Arama & Çalma Sırası Kontrolleri:** Kalıcı arama geçmişi kısayolları, pano desteği (`Ctrl+V` / `C` / `X`), sayfalı arama yükleme, karıştır/tekrar modları ve sıra düzenleme özellikleri eklendi.
-            - **Daha Hızlı Last.fm Bağlantı Ekranı:** Last.fm yetkilendirme ve bağlantı akışı iyileştirilerek giriş ekranının öncekine göre çok daha hızlı açılması sağlandı.
-            - **Ses Motoru & Ses Kontrolü İyileştirmeleri:** Sürüklenebilir ses çubuğu, sessize alma (`M`), `+`/`-` ses kısayolları ve parça geçişlerinde otomatik EQ tazeleme eklendi.
+            - **Yenilenen Arayüz:** Material tarzı paneller, kontroller ve temaya özel renk paletleri; dar pencerelerde daha iyi yerleşim.
+            - **Sürüklenebilir İlerleme Çubuğu:** Sürüklerken konum önizlemesi, bırakınca o saniyeye atlama.
+            - **Linux Ses:** Sadeleştirilmiş çıkış aygıtı listesi; yeniden örnekleme, örnekleme hızı değişimi, hata yönetimi ve çıkış bilgisi iyileştirmeleri.
+            - **Çeviriler:** Ayarlar ve pencerelerdeki eksik metinler tamamlandı.
+            - **Linux Paketleri:** `.deb`, `.rpm` ve `.tar.gz` indirmeleri.
 
             #### Kurulum (Windows)
-            1. Aşağıdaki **Assets** bölümünden **`Nocturne-Setup-v${{ steps.ver.outputs.version }}-win64.exe`** kurulum dosyasını indirin.
-            2. Kurulum sihirbazını çalıştırarak Nocturne **`v${{ steps.ver.outputs.version }}`** sürümünü kurun veya güncelleyin.
+            1. Aşağıdaki **Assets** bölümünden **`Nocturne-Setup-v${{ needs.validate.outputs.version }}-win64.exe`** kurulum dosyasını indirin.
+            2. Kurulum sihirbazını çalıştırarak Nocturne **`v${{ needs.validate.outputs.version }}`** sürümünü kurun veya güncelleyin.
             3. Uygulamayı başlatıp sağ üstteki **Deezer Oturumu** butonundan hesabınıza giriş yapın.
+
+            #### Kurulum (Linux, x86_64, glibc 2.39 veya üzeri)
+            - **Debian / Ubuntu:** `sudo apt install ./nocturne_${{ needs.validate.outputs.version }}_amd64.deb`
+            - **Fedora:** `sudo dnf install ./nocturne-${{ needs.validate.outputs.version }}-1.x86_64.rpm`
+            - **Diğer dağıtımlar:** `nocturne-linux-x86_64.tar.gz` arşivini açıp `./install.sh` çalıştırın. GTK 3, WebKitGTK 4.1 ve GStreamer eklentileri kurulu olmalıdır.
 
             ---
             ### Changelog / Değişiklik Geçmişi

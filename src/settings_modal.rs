@@ -1,7 +1,9 @@
 use crate::NocturneApp;
 use crate::audio_engine::OutputShareMode;
 #[cfg(target_os = "linux")]
-use crate::audio_engine::{LinuxBitDepth, LinuxSampleRate};
+use crate::audio_engine::{
+    LinuxBitDepth, LinuxSampleRate, OutputRequestStatus, output_request_status,
+};
 use crate::i18n::{LanguageSetting, text};
 use crate::icons::lucide_icon;
 use crate::integrations::{LastFmAuthStatus, UpdateCheckState};
@@ -195,7 +197,7 @@ impl NocturneApp {
         let active_format = if self.audio_diag.sample_rate == 0 {
             "—".to_string()
         } else {
-            format!("{active_rate} / {}-bit", self.audio_diag.bit_depth)
+            format!("{active_rate} / {}", self.audio_diag.format_label)
         };
 
         div()
@@ -1277,13 +1279,34 @@ impl NocturneApp {
                         div()
                             .text_size(px(10.5))
                             .text_color(rgb(pal.accent_bright))
-                            .child(format!(
-                                "{}: {} Hz / {}-bit",
-                                text(self.language, "Aktif"),
-                                self.audio_diag.sample_rate,
-                                self.audio_diag.bit_depth
-                            )),
+                            .child(if self.audio_diag.sample_rate == 0 {
+                                format!("{}: —", text(self.language, "Aktif"))
+                            } else {
+                                format!(
+                                    "{}: {} Hz / {}",
+                                    text(self.language, "Aktif"),
+                                    self.audio_diag.sample_rate,
+                                    self.audio_diag.format_label
+                                )
+                            }),
                     ),
+            )
+            .children(
+                match output_request_status(active_sr, active_bits, &self.audio_diag) {
+                    OutputRequestStatus::AsRequested => None,
+                    OutputRequestStatus::CarriedIn32Bit => {
+                        Some("24-bit seçimi 32-bit akış olarak açıldı.")
+                    }
+                    OutputRequestStatus::Unmet => {
+                        Some("Seçilen çıkış biçimi açılamadı; etkin biçim gösteriliyor.")
+                    }
+                }
+                .map(|note| {
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(pal.text_secondary))
+                        .child(text(self.language, note))
+                }),
             )
             .child(
                 div()

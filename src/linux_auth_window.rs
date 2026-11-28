@@ -1,6 +1,7 @@
 use crate::webview_bridge::{
     AudioQuality, EngineEvent, PlaybackState, ResolvedStreamPayload, StreamResolution,
-    UserPlaylist, load_persisted_arl, persist_login_credentials, webview_data_dir,
+    UserPlaylist, get_url_log_line, load_persisted_arl, persist_login_credentials,
+    webview_data_dir,
 };
 use gtk::prelude::*;
 use java_script_core::ValueExt;
@@ -277,22 +278,10 @@ fn run_auth_window(
                             "[Nocturne] Deezer oturum kontrolü: HTTP {http_status}, oturum geçerli: {authenticated}."
                         );
                     }
-                    "get_url_response" => {
-                        let status = payload
-                            .get("status")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        let media_count = payload
-                            .get("media_count")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        let format = payload
-                            .get("format")
-                            .and_then(Value::as_str)
-                            .unwrap_or("yok");
-                        eprintln!(
-                            "[Nocturne] Deezer /get_url yanıtı: HTTP {status}, medya öğesi {media_count}, biçim {format}."
-                        );
+                    "get_url_request" | "get_url_response" => {
+                        if let Some(line) = get_url_log_line(&payload) {
+                            eprintln!("{line}");
+                        }
                     }
                     _ => {}
                 }
