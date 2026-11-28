@@ -120,6 +120,110 @@ pub struct AudioOutputDevice {
     pub is_default: bool,
 }
 
+/// `/proc/asound/cards` içindeki bir ses kartı.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlsaCard {
+    /// ALSA kart kimliği (`CARD=` değeri), ör. "PCH".
+    pub id: String,
+    /// Okunur ad, ör. "HDA Intel PCH".
+    pub long_name: String,
+    /// USB ses aygıtı mı (sürücü `USB-Audio`).
+    pub usb: bool,
+}
+
+/// `/proc/asound/cards` metnini ayrıştırır. Biçim:
+/// ` 0 [PCH            ]: HDA-Intel - HDA Intel PCH` (+ girintili ikinci satır).
+pub fn parse_asound_cards(text: &str) -> Vec<AlsaCard> {
+    text.lines()
+        .filter_map(|line| {
+            let open = line.find('[')?;
+            let close = line[open..].find(']')? + open;
+            // Kart satırı numarayla başlar; girintili açıklama satırları atlanır.
+            if !line[..open].trim().chars().all(|c| c.is_ascii_digit())
+                || line[..open].trim().is_empty()
+            {
+                return None;
+            }
+            let id = line[open + 1..close].trim().to_string();
+            let rest = line[close + 1..].trim_start_matches(':').trim();
+            let (driver, long_name) = rest.split_once(" - ").unwrap_or((rest, rest));
+            Some(AlsaCard {
+                id,
+                long_name: long_name.trim().to_string(),
+                usb: driver.trim().eq_ignore_ascii_case("USB-Audio"),
+            })
+        })
+        .collect()
+}
+
+/// PCM adındaki `CARD=` değeri (ör. "front:CARD=PCH,DEV=0" → "PCH").
+fn pcm_card_id(name: &str) -> Option<&str> {
+    let start = name.find("CARD=")? + "CARD=".len();
+    let rest = &name[start..];
+    Some(rest.split(',').next().unwrap_or(rest))
+}
+
+/// Ham ALSA aygıt listesini kullanıcıya uygun hale getirir:
+/// - Her kart için tek girdi: `front:` (hoparlör/kulaklık analog çıkışı),
+///   yoksa `sysdefault:`; USB kartlarda son çare `plughw:CARD=X,DEV=0`.
+///   Yalnızca HDMI/ham çıkışı olan kartlar (ör. ekran kartı HDMI sesi) gizlenir.
+/// - Bluetooth (bluealsa) çıkışları korunur.
+/// - hw:/plughw:/hdmi:/dmix:/iec958:/surround*: ve pipewire/pulse/default ile
+///   eklenti takma adları (lavrate, speex, upmix…) gizlenir.
+///
+/// `id` gerçek ALSA PCM adı olarak kalır; aygıtı açan kod değişmez.
+pub fn curate_output_devices(names: &[String], cards: &[AlsaCard]) -> Vec<AudioOutputDevice> {
+    let mut card_order: Vec<&str> = Vec::new();
+    for name in names {
+        if let Some(card) = pcm_card_id(name)
+            && !card_order.contains(&card)
+        {
+            card_order.push(card);
+        }
+    }
+
+    let mut out = Vec::new();
+    for card in card_order {
+        let info = cards.iter().find(|c| c.id == card);
+        let usb = info.is_some_and(|c| c.usb);
+        let find = |prefix: &str| {
+            names.iter().find(|n| {
+                n.starts_with(prefix)
+                    && pcm_card_id(n) == Some(card)
+                    && (!n.contains("DEV=") || n.contains("DEV=0"))
+            })
+        };
+        let pick = find("front:")
+            .or_else(|| find("sysdefault:"))
+            .or_else(|| if usb { find("plughw:") } else { None });
+        if let Some(pcm) = pick {
+            let base = info
+                .map(|c| c.long_name.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| card.to_string());
+            out.push(AudioOutputDevice {
+                id: pcm.clone(),
+                name: if usb { format!("{base} (USB)") } else { base },
+                is_default: false,
+            });
+        }
+    }
+
+    for name in names.iter().filter(|n| n.starts_with("bluealsa")) {
+        let label = name
+            .split_once("DEV=")
+            .map(|(_, rest)| rest.split(',').next().unwrap_or(rest).to_string())
+            .map(|addr| format!("Bluetooth ({addr})"))
+            .unwrap_or_else(|| "Bluetooth".to_string());
+        out.push(AudioOutputDevice {
+            id: name.clone(),
+            name: label,
+            is_default: false,
+        });
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioDiagnostics {
     pub device_name: String,
@@ -1233,20 +1337,20 @@ impl AudioEngine {
         }
     }
 
+    /// Kullanıcıya gösterilecek çıkış aygıtları. ALSA her kart için onlarca
+    /// ham PCM (hw:, plughw:, hdmi:, dmix:, surround…) ve eklenti takma adı
+    /// döndürür; bunlar [`curate_output_devices`] ile kart başına tek, okunur
+    /// bir girdiye indirilir. "Sistem Varsayılanı" ayarlarda ayrı satırdır.
     pub fn enumerate_output_devices() -> Vec<AudioOutputDevice> {
         let host = cpal::default_host();
-        let default_name = host.default_output_device().and_then(|d| d.name().ok());
-        host.output_devices()
-            .map(|devs| {
-                devs.filter_map(|d| d.name().ok())
-                    .map(|name| AudioOutputDevice {
-                        is_default: default_name.as_deref() == Some(name.as_str()),
-                        id: name.clone(),
-                        name,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        let names: Vec<String> = host
+            .output_devices()
+            .map(|devs| devs.filter_map(|d| d.name().ok()).collect())
+            .unwrap_or_default();
+        let cards = std::fs::read_to_string("/proc/asound/cards")
+            .map(|text| parse_asound_cards(&text))
+            .unwrap_or_default();
+        curate_output_devices(&names, &cards)
     }
 
     /// `track_id` arayüzün istediği parçadır; `stream_track_id` ise akışın ait olduğu
@@ -1991,6 +2095,7 @@ mod tests {
         mark_decoding_finished, push_frames, retarget_ring, sample_format_bits,
         sample_format_label, soft_limit, stream_error_is_fatal,
     };
+    use super::{curate_output_devices, parse_asound_cards};
     use std::io::{Cursor, Read, Write};
     use std::net::TcpListener;
     use std::thread;
@@ -2550,5 +2655,144 @@ mod tests {
         let mut after_reset = Vec::new();
         resampler.process(&input, &mut after_reset);
         assert_eq!(first, after_reset);
+    }
+
+    /// Bu makinede cpal'in döndürdüğü gerçek liste (49 girdi).
+    const REAL_DEVICES: &[&str] = &[
+        "lavrate",
+        "samplerate",
+        "speexrate",
+        "pipewire",
+        "pulse",
+        "speex",
+        "upmix",
+        "vdownmix",
+        "default",
+        "hw:CARD=PCH,DEV=0",
+        "hw:CARD=PCH,DEV=3",
+        "hw:CARD=PCH,DEV=7",
+        "hw:CARD=PCH,DEV=8",
+        "hw:CARD=PCH,DEV=9",
+        "plughw:CARD=PCH,DEV=0",
+        "plughw:CARD=PCH,DEV=3",
+        "plughw:CARD=PCH,DEV=7",
+        "plughw:CARD=PCH,DEV=8",
+        "plughw:CARD=PCH,DEV=9",
+        "sysdefault:CARD=PCH",
+        "front:CARD=PCH,DEV=0",
+        "surround40:CARD=PCH,DEV=0",
+        "surround51:CARD=PCH,DEV=0",
+        "surround71:CARD=PCH,DEV=0",
+        "hdmi:CARD=PCH,DEV=0",
+        "hdmi:CARD=PCH,DEV=1",
+        "hdmi:CARD=PCH,DEV=2",
+        "hdmi:CARD=PCH,DEV=3",
+        "dmix:CARD=PCH,DEV=0",
+        "dmix:CARD=PCH,DEV=3",
+        "dmix:CARD=PCH,DEV=7",
+        "dmix:CARD=PCH,DEV=8",
+        "dmix:CARD=PCH,DEV=9",
+        "hw:CARD=NVidia,DEV=3",
+        "hw:CARD=NVidia,DEV=7",
+        "hw:CARD=NVidia,DEV=8",
+        "hw:CARD=NVidia,DEV=9",
+        "plughw:CARD=NVidia,DEV=3",
+        "plughw:CARD=NVidia,DEV=7",
+        "plughw:CARD=NVidia,DEV=8",
+        "plughw:CARD=NVidia,DEV=9",
+        "hdmi:CARD=NVidia,DEV=0",
+        "hdmi:CARD=NVidia,DEV=1",
+        "hdmi:CARD=NVidia,DEV=2",
+        "hdmi:CARD=NVidia,DEV=3",
+        "dmix:CARD=NVidia,DEV=3",
+        "dmix:CARD=NVidia,DEV=7",
+        "dmix:CARD=NVidia,DEV=8",
+        "dmix:CARD=NVidia,DEV=9",
+    ];
+
+    const REAL_CARDS: &str = " 0 [PCH            ]: HDA-Intel - HDA Intel PCH
+                      HDA Intel PCH at 0x6203130000 irq 167
+ 1 [NVidia         ]: HDA-Intel - HDA NVidia
+                      HDA NVidia at 0x48000000 irq 17
+";
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_proc_asound_cards() {
+        let cards = parse_asound_cards(REAL_CARDS);
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].id, "PCH");
+        assert_eq!(cards[0].long_name, "HDA Intel PCH");
+        assert!(!cards[0].usb);
+        assert_eq!(cards[1].id, "NVidia");
+        let usb = parse_asound_cards(" 2 [Device         ]: USB-Audio - USB Audio Device\n");
+        assert!(usb[0].usb);
+        assert_eq!(usb[0].long_name, "USB Audio Device");
+    }
+
+    #[test]
+    fn curates_real_device_list_to_one_speaker_entry() {
+        let out = curate_output_devices(&names(REAL_DEVICES), &parse_asound_cards(REAL_CARDS));
+        // 49 ham girdiden yalnızca dahili kartın hoparlör/kulaklık çıkışı kalır;
+        // NVidia kartında yalnızca HDMI/ham çıkış var, gizlenir.
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].id, "front:CARD=PCH,DEV=0");
+        assert_eq!(out[0].name, "HDA Intel PCH");
+        for d in &out {
+            for hidden in ["hw:", "plughw:", "hdmi:", "dmix:", "surround"] {
+                assert!(!d.id.starts_with(hidden), "{}", d.id);
+            }
+            assert!(!["pipewire", "pulse", "default"].contains(&d.id.as_str()));
+        }
+    }
+
+    #[test]
+    fn keeps_usb_and_bluetooth_outputs() {
+        let raw = names(&[
+            "pipewire",
+            "default",
+            "hw:CARD=PCH,DEV=0",
+            "front:CARD=PCH,DEV=0",
+            "hw:CARD=Device,DEV=0",
+            "plughw:CARD=Device,DEV=0",
+            "sysdefault:CARD=Device",
+            "front:CARD=Device,DEV=0",
+            "iec958:CARD=Device,DEV=0",
+            "hw:CARD=Dac,DEV=0",
+            "plughw:CARD=Dac,DEV=0",
+            "bluealsa:DEV=00:1B:66:AA:BB:CC,PROFILE=a2dp",
+        ]);
+        let cards = parse_asound_cards(
+            " 0 [PCH            ]: HDA-Intel - HDA Intel PCH
+ 2 [Device         ]: USB-Audio - USB Audio Device
+ 3 [Dac            ]: USB-Audio - Topping D10
+",
+        );
+        let out = curate_output_devices(&raw, &cards);
+        let ids: Vec<&str> = out.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "front:CARD=PCH,DEV=0",
+                "front:CARD=Device,DEV=0",
+                // Yalnız hw/plughw sunan USB DAC: son çare plughw.
+                "plughw:CARD=Dac,DEV=0",
+                "bluealsa:DEV=00:1B:66:AA:BB:CC,PROFILE=a2dp",
+            ]
+        );
+        assert_eq!(out[1].name, "USB Audio Device (USB)");
+        assert_eq!(out[2].name, "Topping D10 (USB)");
+        assert_eq!(out[3].name, "Bluetooth (00:1B:66:AA:BB:CC)");
+    }
+
+    #[test]
+    fn falls_back_to_card_id_without_proc_info() {
+        let out = curate_output_devices(&names(&["sysdefault:CARD=Generic"]), &[]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, "sysdefault:CARD=Generic");
+        assert_eq!(out[0].name, "Generic");
     }
 }
