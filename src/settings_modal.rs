@@ -7,6 +7,7 @@ use crate::icons::lucide_icon;
 use crate::integrations::{LastFmAuthStatus, UpdateCheckState};
 use crate::spatial_audio::SpatialMode;
 use crate::theme::{ThemeId, ThemePalette};
+use crate::ui;
 use crate::webview_bridge::AudioQuality;
 use gpui::{
     Context, ElementId, InteractiveElement, IntoElement, ParentElement, Styled, div, prelude::*,
@@ -39,6 +40,21 @@ const SPATIAL_MODES: [(SpatialMode, &str); 5] = [
         "Büyük konser salonu yansımaları ve geniş akustik hacim",
     ),
 ];
+
+/// Ayarlar kartının en geniş hali; daha dar pencerelerde pencereye sığar.
+const MODAL_MAX_W: f32 = 860.0;
+/// Ayarlar kartının en yüksek hali.
+const MODAL_MAX_H: f32 = 740.0;
+/// Arka plan ile kart arasındaki boşluk (her kenar).
+const MODAL_MARGIN: f32 = 24.0;
+/// Başlık + sekmeler + bir miktar içerik görünsün diye alt sınır.
+const MODAL_MIN_H: f32 = 240.0;
+
+/// Pencere yüksekliğine göre kartın azami yüksekliği. İçerik bundan uzunsa
+/// kart içindeki `settings-modal-scroll` alanı kayar.
+fn modal_max_height(viewport_height: f32) -> f32 {
+    (viewport_height - 2.0 * MODAL_MARGIN).clamp(MODAL_MIN_H, MODAL_MAX_H)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -79,8 +95,10 @@ impl NocturneApp {
     pub fn render_settings_modal(
         &mut self,
         pal: ThemePalette,
+        viewport_height: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let max_height = modal_max_height(viewport_height);
         div()
             .id("settings-modal-backdrop")
             .occlude()
@@ -90,7 +108,7 @@ impl NocturneApp {
             .flex()
             .items_center()
             .justify_center()
-            .p(px(24.0))
+            .p(px(MODAL_MARGIN))
             .on_scroll_wheel(cx.listener(|_, _, _, cx| {
                 cx.stop_propagation();
             }))
@@ -102,16 +120,18 @@ impl NocturneApp {
                 div()
                     .id("settings-modal-card")
                     .occlude()
-                    .w(px(860.0))
-                    .max_h(px(740.0))
+                    // Geniş pencerede 860 px, dar pencerede kenar boşluğu kadar içeride.
+                    .w_full()
+                    .max_w(px(MODAL_MAX_W))
+                    .max_h(px(max_height))
+                    // Yükseltilmiş iletişim kutusu: "high" yüzey + gölge, kenarlıksız.
                     .p(px(20.0))
-                    .rounded(px(14.0))
-                    .bg(rgb(pal.modal_bg))
-                    .border_1()
-                    .border_color(rgb(pal.border_strong))
+                    .rounded(px(ui::kit::RADIUS_LG + 4.0))
+                    .bg(rgb(pal.surface_high))
+                    .shadow(ui::kit::elevation(3))
                     .flex()
                     .flex_col()
-                    .gap(px(14.0))
+                    .gap(px(16.0))
                     .on_scroll_wheel(cx.listener(|_, _, _, cx| {
                         cx.stop_propagation();
                     }))
@@ -163,11 +183,14 @@ impl NocturneApp {
         } else {
             format!("{:.1} kHz", self.audio_diag.sample_rate as f32 / 1000.0)
         };
-        let active_mode = match self.audio_diag.active_mode {
-            // Linux'ta özel mod uygulanmıyor; başlık gerçek çıkışı gösterir.
-            OutputShareMode::Exclusive if cfg!(windows) => "Exclusive",
-            _ => "Shared",
-        };
+        let active_mode = text(
+            self.language,
+            match self.audio_diag.active_mode {
+                // Linux'ta özel mod uygulanmıyor; başlık gerçek çıkışı gösterir.
+                OutputShareMode::Exclusive if cfg!(windows) => "Exclusive",
+                _ => "Shared",
+            },
+        );
         // 0 = açık akış yok.
         let active_format = if self.audio_diag.sample_rate == 0 {
             "—".to_string()
@@ -179,17 +202,24 @@ impl NocturneApp {
             .flex()
             .items_center()
             .justify_between()
+            .gap(px(12.0))
             .child(
-                div().flex().flex_col().gap(px(2.0)).child(
+                div().flex_shrink_0().flex().flex_col().gap(px(2.0)).child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
-                        .child(lucide_icon("settings", 17.0, rgb(pal.accent_bright)))
+                        .gap(px(10.0))
+                        .child(ui::kit::icon_tile(
+                            ui::kit::CONTROL_SM,
+                            pal.primary_container,
+                            "settings",
+                            pal.on_primary_container,
+                        ))
                         .child(
                             div()
-                                .text_size(px(16.0))
+                                .text_size(px(18.0))
                                 .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(rgb(pal.text_primary))
                                 .child(text(self.language, "Ayarlar")),
                         ),
                 ),
@@ -197,60 +227,60 @@ impl NocturneApp {
             .child(
                 div()
                     .flex()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .justify_end()
                     .items_center()
                     .gap(px(8.0))
+                    // Etkin çıkış özeti: dar pencerede "…" ile kesilir, "Kapat" hep görünür.
                     .child(
                         div()
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(pal.bg_row))
-                            .border_1()
-                            .border_color(rgb(pal.border_subtle))
+                            .flex_shrink_1()
+                            .min_w(px(0.0))
+                            .h(px(ui::kit::CONTROL_SM))
+                            .px(px(12.0))
+                            .rounded(px(ui::kit::RADIUS_FULL))
+                            .bg(rgb(pal.surface_container))
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
-                            .text_size(px(10.5))
+                            .gap(px(6.0))
+                            .text_size(px(11.0))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(rgb(pal.text_secondary))
-                            .child(lucide_icon(
-                                "headphones",
-                                12.0,
-                                rgb(
-                                    if cfg!(windows)
-                                        && self.audio_diag.active_mode == OutputShareMode::Exclusive
-                                    {
-                                        0x34D399
-                                    } else {
-                                        pal.accent_bright
-                                    },
-                                ),
-                            ))
-                            .child(format!(
+                            .child(
+                                lucide_icon(
+                                    "headphones",
+                                    13.0,
+                                    rgb(
+                                        if cfg!(windows)
+                                            && self.audio_diag.active_mode
+                                                == OutputShareMode::Exclusive
+                                        {
+                                            pal.success
+                                        } else {
+                                            pal.accent_bright
+                                        },
+                                    ),
+                                )
+                                .flex_shrink_0(),
+                            )
+                            .child(ui::truncate_label(format!(
                                 "{} • {} • {}",
                                 self.audio_diag.active_device_name, active_format, active_mode
-                            )),
+                            ))),
                     )
                     .child(
-                        div()
-                            .id("close-settings-modal")
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(pal.bg_chip))
-                            .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_size(px(11.5))
-                            .text_color(rgb(pal.text_primary))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings_modal_open = false;
-                                cx.notify();
-                            }))
-                            .child(lucide_icon("x", 13.5, rgb(pal.text_primary)))
-                            .child(text(self.language, "Kapat")),
+                        ui::kit::toggle_button(
+                            "close-settings-modal",
+                            "x",
+                            Some(text(self.language, "Kapat").into()),
+                            false,
+                            &pal,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings_modal_open = false;
+                            cx.notify();
+                        })),
                     ),
             )
     }
@@ -261,76 +291,24 @@ impl NocturneApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active_tab = self.settings_tab;
-        div()
-            .p(px(4.0))
-            .rounded(px(10.0))
-            .bg(rgb(pal.bg_panel))
-            .border_1()
-            .border_color(rgb(pal.border_subtle))
-            .flex()
-            .items_center()
-            .gap(px(5.0))
-            .children(SettingsTab::ALL.iter().enumerate().map(|(idx, &tab)| {
-                let is_active = tab == active_tab;
-                div()
-                    .id(ElementId::Name(format!("settings-tab-{idx}").into()))
-                    .flex_1()
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(7.0))
-                    .bg(if is_active {
-                        rgb(pal.bg_row_active)
-                    } else {
-                        rgba(0x00000000)
-                    })
-                    .border_1()
-                    .border_color(if is_active {
-                        rgb(pal.accent)
-                    } else {
-                        rgba(0x00000000)
-                    })
-                    .hover(|s| {
-                        if is_active {
-                            s
-                        } else {
-                            s.bg(rgb(pal.bg_chip_hover))
-                        }
-                    })
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(6.0))
-                    .text_size(px(12.0))
-                    .font_weight(if is_active {
-                        gpui::FontWeight::SEMIBOLD
-                    } else {
-                        gpui::FontWeight::MEDIUM
-                    })
-                    .text_color(if is_active {
-                        rgb(pal.text_primary)
-                    } else {
-                        rgb(pal.text_secondary)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.settings_tab = tab;
-                        this.preset_name_focused = false;
-                        if tab == SettingsTab::Audio {
-                            Self::spawn_device_scan(this.bg_tx.clone());
-                        }
-                        cx.notify();
-                    }))
-                    .child(lucide_icon(
-                        tab.icon_name(),
-                        13.5,
-                        rgb(if is_active {
-                            pal.text_primary
-                        } else {
-                            pal.text_secondary
-                        }),
-                    ))
-                    .child(text(self.language, tab.key()))
+        // Bölümlü kontrol: seçili sekme ton kabında.
+        ui::kit::segmented(&pal).children(SettingsTab::ALL.iter().enumerate().map(|(idx, &tab)| {
+            ui::kit::segment(
+                ElementId::Name(format!("settings-tab-{idx}").into()),
+                tab.icon_name(),
+                text(self.language, tab.key()),
+                tab == active_tab,
+                &pal,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.settings_tab = tab;
+                this.preset_name_focused = false;
+                if tab == SettingsTab::Audio {
+                    Self::spawn_device_scan(this.bg_tx.clone());
+                }
+                cx.notify();
             }))
+        }))
     }
 
     fn render_theme_section(
@@ -338,12 +316,8 @@ impl NocturneApp {
         pal: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        div()
-            .p(px(14.0))
-            .rounded(px(10.0))
-            .bg(rgb(pal.bg_panel))
-            .border_1()
-            .border_color(rgb(pal.border_subtle))
+        ui::kit::card(ui::kit::Surface::Container, &pal)
+            .p(px(16.0))
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -421,12 +395,8 @@ impl NocturneApp {
         pal: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        div()
-            .p(px(14.0))
-            .rounded(px(10.0))
-            .bg(rgb(pal.bg_panel))
-            .border_1()
-            .border_color(rgb(pal.border_subtle))
+        ui::kit::card(ui::kit::Surface::Container, &pal)
+            .p(px(16.0))
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -499,32 +469,36 @@ impl NocturneApp {
         let lastfm_auth_pending =
             matches!(lastfm_status, LastFmAuthStatus::WaitingForBrowserApproval);
         let discord_status_color = if discord_connected {
-            0x22C55E
+            pal.success
         } else if discord_on {
-            0xF59E0B
+            pal.warning
         } else {
             pal.text_muted
         };
         let lastfm_status_color = if lastfm_session.is_some() && lastfm_on {
-            0x22C55E
+            pal.success
         } else if lastfm_auth_pending || matches!(lastfm_status, LastFmAuthStatus::Error(_)) {
-            0xF59E0B
+            pal.warning
         } else {
             pal.text_muted
         };
         let lastfm_status_text = match &lastfm_status {
-            LastFmAuthStatus::LoggedOut => "Bağlı değil".to_string(),
-            LastFmAuthStatus::WaitingForBrowserApproval => "Tarayıcıda onay bekleniyor".to_string(),
-            LastFmAuthStatus::LoggedIn { .. } => "Bağlı".to_string(),
-            LastFmAuthStatus::Error(error) => format!("Hata: {error}"),
+            LastFmAuthStatus::LoggedOut => text(self.language, "Bağlı değil"),
+            LastFmAuthStatus::WaitingForBrowserApproval => {
+                text(self.language, "Tarayıcıda onay bekleniyor")
+            }
+            LastFmAuthStatus::LoggedIn { .. } => text(self.language, "Bağlı"),
+            LastFmAuthStatus::Error(error) => {
+                format!("{} {error}", text(self.language, "Hata:"))
+            }
         };
         let update_state = self.updater.state();
         let update_status_color = match &update_state {
-            UpdateCheckState::UpToDate => 0x22C55E,
+            UpdateCheckState::UpToDate => pal.success,
             UpdateCheckState::Checking
             | UpdateCheckState::Available(_)
-            | UpdateCheckState::Downloading { .. } => 0xF59E0B,
-            UpdateCheckState::Downloaded { .. } => 0x22C55E,
+            | UpdateCheckState::Downloading { .. } => pal.warning,
+            UpdateCheckState::Downloaded { .. } => pal.success,
             UpdateCheckState::Idle | UpdateCheckState::Error(_) => pal.text_muted,
         };
         let update_action_label = match &update_state {
@@ -541,12 +515,8 @@ impl NocturneApp {
             _ => None,
         };
 
-        div()
-            .p(px(14.0))
-            .rounded(px(10.0))
-            .bg(rgb(pal.bg_panel))
-            .border_1()
-            .border_color(rgb(pal.border_subtle))
+        ui::kit::card(ui::kit::Surface::Container, &pal)
+            .p(px(16.0))
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -616,7 +586,7 @@ impl NocturneApp {
                             .py(px(5.0))
                             .rounded(px(6.0))
                             .bg(if discord_on {
-                                rgb(0x16A34A)
+                                rgb(pal.success_container)
                             } else {
                                 rgb(pal.bg_chip)
                             })
@@ -676,7 +646,10 @@ impl NocturneApp {
                                     .text_size(px(10.5))
                                     .text_color(rgb(pal.text_secondary))
                                     .child(if let Some(ref user) = lastfm_session {
-                                        format!("Bağlı hesap: @{user} ({lastfm_status_text})")
+                                        format!(
+                                            "{} @{user} ({lastfm_status_text})",
+                                            text(self.language, "Bağlı hesap:")
+                                        )
                                     } else {
                                         lastfm_status_text
                                     }),
@@ -714,10 +687,10 @@ impl NocturneApp {
                                         .px(px(10.0))
                                         .py(px(5.0))
                                         .rounded(px(6.0))
-                                        .bg(rgb(0xD97706))
+                                        .bg(rgb(pal.warning_container))
                                         .text_size(px(11.0))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xFFFFFF))
+                                        .text_color(rgb(pal.on_warning_container))
                                         .child(text(self.language, "Tarayıcıda onay bekleniyor")),
                                 )
                             })
@@ -729,7 +702,7 @@ impl NocturneApp {
                                         .py(px(5.0))
                                         .rounded(px(6.0))
                                         .bg(if lastfm_on {
-                                            rgb(0x16A34A)
+                                            rgb(pal.success_container)
                                         } else {
                                             rgb(pal.bg_chip)
                                         })
@@ -753,7 +726,7 @@ impl NocturneApp {
                                         .py(px(5.0))
                                         .rounded(px(6.0))
                                         .bg(rgb(pal.bg_chip))
-                                        .hover(|s| s.bg(rgb(0x7F1D1D)))
+                                        .hover(|s| s.bg(rgb(pal.danger_container)))
                                         .cursor_pointer()
                                         .text_size(px(11.0))
                                         .text_color(rgb(pal.text_secondary))
@@ -826,8 +799,10 @@ impl NocturneApp {
                                             "En güncel Nocturne sürümünü kullanıyorsun.",
                                         ),
                                         UpdateCheckState::Available(info) => format!(
-                                            "Yeni sürüm mevcut: v{} — İndirmek için tıkla",
-                                            info.latest_version
+                                            "{} v{} — {}",
+                                            text(self.language, "Yeni sürüm mevcut:"),
+                                            info.latest_version,
+                                            text(self.language, "İndirmek için tıkla")
                                         ),
                                         UpdateCheckState::Downloading { progress_pct, .. } => {
                                             format!(
@@ -843,7 +818,10 @@ impl NocturneApp {
                                             )
                                         }
                                         UpdateCheckState::Error(err) => {
-                                            format!("Denetim tamamlanamadı: {err}")
+                                            format!(
+                                                "{} {err}",
+                                                text(self.language, "Denetim tamamlanamadı:")
+                                            )
                                         }
                                     }),
                             ),
@@ -860,12 +838,18 @@ impl NocturneApp {
                                         .px(px(10.0))
                                         .py(px(5.0))
                                         .rounded(px(6.0))
-                                        .bg(rgb(0x16A34A))
-                                        .hover(|s| s.bg(rgb(0x22C55E)))
+                                        .bg(rgb(pal.success_container))
+                                        .hover(|s| {
+                                            s.bg(gpui::rgba(ui::kit::legible_state_layer(
+                                                pal.success_container,
+                                                pal.on_success_container,
+                                                ui::kit::STATE_HOVER,
+                                            )))
+                                        })
                                         .cursor_pointer()
                                         .text_size(px(11.0))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xFFFFFF))
+                                        .text_color(rgb(pal.on_success_container))
                                         .flex()
                                         .items_center()
                                         .gap(px(5.0))
@@ -923,7 +907,7 @@ impl NocturneApp {
                                                 button.child(lucide_icon(
                                                     "download",
                                                     12.5,
-                                                    rgb(0xFFFFFF),
+                                                    rgb(pal.on_success_container),
                                                 ))
                                             },
                                         )
@@ -958,12 +942,8 @@ impl NocturneApp {
     ) -> impl IntoElement {
         let is_default_sel = self.selected_device_id.is_none();
 
-        div()
-            .p(px(14.0))
-            .rounded(px(10.0))
-            .bg(rgb(pal.bg_panel))
-            .border_1()
-            .border_color(rgb(pal.border_subtle))
+        ui::kit::card(ui::kit::Surface::Container, &pal)
+            .p(px(16.0))
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -1166,12 +1146,8 @@ impl NocturneApp {
             "Doğrudan donanım çıkışı",
         );
 
-        div()
-            .p(px(14.0))
-            .rounded(px(10.0))
-            .bg(rgb(pal.bg_panel))
-            .border_1()
-            .border_color(rgb(pal.border_subtle))
+        ui::kit::card(ui::kit::Surface::Container, &pal)
+            .p(px(16.0))
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -1276,12 +1252,8 @@ impl NocturneApp {
         let active_sr = self.linux_sample_rate;
         let active_bits = self.linux_bit_depth;
 
-        div()
-            .p(px(14.0))
-            .rounded(px(10.0))
-            .bg(rgb(pal.bg_panel))
-            .border_1()
-            .border_color(rgb(pal.border_subtle))
+        ui::kit::card(ui::kit::Surface::Container, &pal)
+            .p(px(16.0))
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -1431,12 +1403,8 @@ impl NocturneApp {
         let active_q = self.audio_quality;
         let norm_on = self.normalize_volume;
 
-        div()
-            .p(px(14.0))
-            .rounded(px(10.0))
-            .bg(rgb(pal.bg_panel))
-            .border_1()
-            .border_color(rgb(pal.border_subtle))
+        ui::kit::card(ui::kit::Surface::Container, &pal)
+            .p(px(16.0))
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -1603,7 +1571,7 @@ impl NocturneApp {
                             .px(px(3.0))
                             .rounded(px(11.0))
                             .bg(if norm_on {
-                                rgb(0x16A34A)
+                                rgb(pal.success_container)
                             } else {
                                 rgb(pal.bg_chip_hover)
                             })
@@ -1635,12 +1603,8 @@ impl NocturneApp {
             .map(|(_, d)| *d)
             .unwrap_or("Doğal stereo sahneyi bozmadan hafif kanal çapraz beslemesi (Crossfeed)");
 
-        div()
-            .p(px(14.0))
-            .rounded(px(10.0))
-            .bg(rgb(pal.bg_panel))
-            .border_1()
-            .border_color(rgb(pal.border_subtle))
+        ui::kit::card(ui::kit::Surface::Container, &pal)
+            .p(px(16.0))
             .flex()
             .flex_col()
             .gap(px(9.0))
@@ -1670,7 +1634,7 @@ impl NocturneApp {
                             .py(px(4.0))
                             .rounded(px(6.0))
                             .bg(if spatial_on {
-                                rgb(0x16A34A)
+                                rgb(pal.success_container)
                             } else {
                                 rgb(pal.bg_chip)
                             })
@@ -1773,12 +1737,8 @@ impl NocturneApp {
             self.eq_preset_input.clone()
         };
 
-        div()
-            .p(px(14.0))
-            .rounded(px(10.0))
-            .bg(rgb(pal.bg_panel))
-            .border_1()
-            .border_color(rgb(pal.border_subtle))
+        ui::kit::card(ui::kit::Surface::Container, &pal)
+            .p(px(16.0))
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -1840,7 +1800,7 @@ impl NocturneApp {
                                     .py(px(4.0))
                                     .rounded(px(6.0))
                                     .bg(if self.eq_enabled {
-                                        rgb(0x16A34A)
+                                        rgb(pal.success_container)
                                     } else {
                                         rgb(pal.bg_chip)
                                     })
@@ -2190,7 +2150,7 @@ impl NocturneApp {
                                     .id(ElementId::Name(format!("del-user-preset-{idx}").into()))
                                     .px(px(3.0))
                                     .rounded(px(3.0))
-                                    .hover(|s| s.bg(rgb(0x7F1D1D)))
+                                    .hover(|s| s.bg(rgb(pal.danger_container)))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -2293,5 +2253,20 @@ impl NocturneApp {
                 cx.notify();
             }))
             .child(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::modal_max_height;
+
+    #[test]
+    fn modal_height_follows_viewport_within_bounds() {
+        // Büyük pencere: eski sabit üst sınır korunur.
+        assert_eq!(modal_max_height(1080.0), 740.0);
+        // Orta pencere: kenar boşlukları kadar küçülür.
+        assert_eq!(modal_max_height(600.0), 552.0);
+        // Çok küçük pencere: alt sınır.
+        assert_eq!(modal_max_height(200.0), 240.0);
     }
 }

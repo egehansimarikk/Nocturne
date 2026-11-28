@@ -20,6 +20,7 @@ mod integrations;
 mod lyrics;
 mod settings_modal;
 mod theme;
+mod ui;
 
 #[cfg(windows)]
 mod webview_bridge;
@@ -205,6 +206,8 @@ const SEARCH_HISTORY_LIMIT: usize = 8;
 const NAV_HISTORY_LIMIT: usize = 30;
 const PLAYLIST_VERIFY_TIMEOUT: Duration = Duration::from_secs(16);
 const VOLUME_SLIDER_WIDTH: f32 = 92.0;
+/// "Çalma listesine ekle" penceresindeki `uniform_list` satır yüksekliği.
+const PICKER_ROW_H: f32 = 36.0;
 const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 
 fn data_dir() -> PathBuf {
@@ -639,6 +642,9 @@ pub struct NocturneApp {
     pub muted: bool,
     pub volume_before_mute: f32,
     pub volume_dragging: bool,
+    /// Seek çubuğu sürüklenirken önizleme oranı (0..1); `None` = sürükleme yok.
+    /// Sürükleme sırasında yalnızca görünüm güncellenir, arama bırakınca yapılır.
+    pub seek_drag_ratio: Option<f32>,
 
     // Tek Birleşik Ayarlar Penceresi
     pub settings_modal_open: bool,
@@ -1262,7 +1268,20 @@ impl NocturneApp {
                                 app.thumb_cache.insert(url, Arc::from(path));
                                 should_notify = true;
                             }
-                            BgTaskResult::AudioDevices(devs) => {
+                            BgTaskResult::AudioDevices(mut devs) => {
+                                // Kayıtlı seçim artık listede gösterilmeyen bir aygıtsa
+                                // (ör. eski ayardaki ham "hw:" girdisi) yine de görünür
+                                // kalsın: hangi aygıtın etkin olduğu belli olur ve
+                                // kullanıcı başka birine geçebilir.
+                                if let Some(selected) = app.selected_device_id.as_ref()
+                                    && !devs.iter().any(|d| &d.id == selected)
+                                {
+                                    devs.push(AudioOutputDevice {
+                                        id: selected.clone(),
+                                        name: selected.clone(),
+                                        is_default: false,
+                                    });
+                                }
                                 app.output_devices = devs;
                                 should_notify = true;
                             }
@@ -1501,6 +1520,7 @@ impl NocturneApp {
             muted: false,
             volume_before_mute: init_vol,
             volume_dragging: false,
+            seek_drag_ratio: None,
             settings_modal_open: false,
             settings_tab: SettingsTab::Appearance,
             language: cfg.language,
@@ -1847,6 +1867,22 @@ impl NocturneApp {
         self.volume = (self.volume + delta).clamp(0.0, 1.0);
         self.engine.set_volume(self.volume);
         self.save_config();
+    }
+
+    /// Seek çubuğundaki oranı uygular (tıklama/sürükleme bırakıldığında).
+    /// Sona 1 sn'den yakınsa parça bitmiş sayılır; aksi halde motor o konuma gider.
+    fn commit_seek(&mut self, ratio: f32) {
+        if self.state.duration <= 0.0 {
+            return;
+        }
+        let target_sec = ratio.clamp(0.0, 1.0) as f64 * self.state.duration;
+        self.last_seek_at = Instant::now();
+        if target_sec >= self.state.duration - 1.0 {
+            self.handle_track_ended();
+        } else {
+            self.state.current_time = target_sec;
+            self.engine.seek_to(target_sec);
+        }
     }
 
     fn set_volume_from_mouse_x(&mut self, mouse_x: f32, slider_right: f32) {
@@ -2604,61 +2640,58 @@ impl NocturneApp {
             .child(
                 div()
                     .id("new-playlist-card")
-                    .w(px(420.0))
-                    .p(px(16.0))
-                    .rounded(px(12.0))
-                    .bg(rgb(pal.modal_bg))
-                    .border_1()
-                    .border_color(rgb(pal.border_strong))
+                    // Yükseltilmiş iletişim kutusu; dar pencerede ekrana sığar.
+                    .w_full()
+                    .max_w(px(420.0))
+                    .p(px(20.0))
+                    .rounded(px(ui::kit::RADIUS_LG + 4.0))
+                    .bg(rgb(pal.surface_high))
+                    .shadow(ui::kit::elevation(3))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(14.0))
                     .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(12.0))
                             .child(
-                                div()
-                                    .text_size(px(15.0))
+                                ui::truncate_label(text(language, "Yeni çalma listesi"))
+                                    .text_size(px(18.0))
                                     .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(pal.text_primary))
-                                    .child(text(language, "Yeni çalma listesi")),
+                                    .text_color(rgb(pal.text_primary)),
                             )
                             .child(
-                                div()
-                                    .id("close-new-playlist")
-                                    .flex()
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(px(5.0))
-                                    .bg(rgb(pal.bg_chip))
-                                    .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(pal.text_secondary))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.close_new_playlist_modal();
-                                        cx.notify();
-                                    }))
-                                    .child(lucide_icon("x", 13.0, rgb(pal.text_secondary)))
-                                    .child(text(language, "Kapat")),
+                                ui::kit::toggle_button(
+                                    "close-new-playlist",
+                                    "x",
+                                    Some(text(language, "Kapat").into()),
+                                    false,
+                                    &pal,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_new_playlist_modal();
+                                    cx.notify();
+                                })),
                             ),
                     )
                     .child(
                         div()
                             .id("new-playlist-input")
-                            .px(px(10.0))
-                            .py(px(9.0))
-                            .rounded(px(7.0))
-                            .bg(rgb(pal.bg_row))
+                            .h(px(40.0))
+                            .px(px(14.0))
+                            .rounded(px(ui::kit::RADIUS_MD))
+                            .bg(rgb(pal.surface_container))
                             .border_1()
-                            .border_color(rgb(pal.accent))
-                            .text_size(px(12.5))
+                            .border_color(rgb(pal.accent_bright))
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_start()
+                            .text_size(px(13.0))
                             .cursor_text()
                             .text_color(if input_empty {
                                 rgb(pal.text_muted)
@@ -2675,8 +2708,12 @@ impl NocturneApp {
                     .when_some(error, |card, message| {
                         card.child(
                             div()
-                                .text_size(px(11.0))
-                                .text_color(rgb(0xE5484D))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(11.5))
+                                .text_color(rgb(pal.danger))
+                                .child(lucide_icon("x", 13.0, rgb(pal.danger)).flex_shrink_0())
                                 .child(message),
                         )
                     })
@@ -2693,52 +2730,41 @@ impl NocturneApp {
                                 text(language, "Enter ile oluştur, Esc ile kapat.")
                             }),
                     )
+                    // Eylemler sağda: metin "İptal", dolu "Oluştur" (ad boşken soluk).
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .justify_end()
+                            .gap(px(8.0))
                             .child(
-                                div()
-                                    .id("cancel-new-playlist")
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgb(pal.bg_chip))
-                                    .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                    .cursor_pointer()
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(pal.text_secondary))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.close_new_playlist_modal();
-                                        cx.notify();
-                                    }))
-                                    .child(text(language, "İptal")),
+                                ui::kit::button(
+                                    "cancel-new-playlist",
+                                    ui::kit::ButtonVariant::Text,
+                                    ui::kit::ControlSize::Medium,
+                                    None,
+                                    text(language, "İptal"),
+                                    &pal,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_new_playlist_modal();
+                                    cx.notify();
+                                })),
                             )
                             .child(
-                                div()
-                                    .id("confirm-new-playlist")
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded(px(6.0))
-                                    .bg(if can_submit {
-                                        rgb(pal.accent)
-                                    } else {
-                                        rgb(pal.bg_chip)
-                                    })
-                                    .cursor_pointer()
-                                    .text_size(px(11.5))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(if can_submit {
-                                        rgb(pal.bg_root)
-                                    } else {
-                                        rgb(pal.text_muted)
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_new_playlist();
-                                        cx.notify();
-                                    }))
-                                    .child(text(language, "Oluştur")),
+                                ui::kit::button(
+                                    "confirm-new-playlist",
+                                    ui::kit::ButtonVariant::Filled,
+                                    ui::kit::ControlSize::Medium,
+                                    Some("plus"),
+                                    text(language, "Oluştur"),
+                                    &pal,
+                                )
+                                .when(!can_submit, |b| b.opacity(0.45))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.submit_new_playlist();
+                                    cx.notify();
+                                })),
                             ),
                     ),
             )
@@ -2766,54 +2792,50 @@ impl NocturneApp {
             .child(
                 div()
                     .id("playlist-picker-card")
-                    .w(px(390.0))
+                    .w_full()
+                    .max_w(px(390.0))
                     .max_h(px(460.0))
-                    .p(px(16.0))
-                    .rounded(px(12.0))
-                    .bg(rgb(pal.modal_bg))
-                    .border_1()
-                    .border_color(rgb(pal.border_strong))
+                    .p(px(20.0))
+                    .rounded(px(ui::kit::RADIUS_LG + 4.0))
+                    .bg(rgb(pal.surface_high))
+                    .shadow(ui::kit::elevation(3))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(12.0))
                     .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(12.0))
                             .child(
-                                div()
-                                    .text_size(px(15.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(pal.text_primary))
-                                    .child(text(self.language, "Şarkıyı çalma listesine ekle")),
+                                ui::truncate_label(text(
+                                    self.language,
+                                    "Şarkıyı çalma listesine ekle",
+                                ))
+                                .text_size(px(17.0))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(rgb(pal.text_primary)),
                             )
                             .child(
-                                div()
-                                    .id("close-playlist-picker")
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(px(5.0))
-                                    .bg(rgb(pal.bg_chip))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(pal.text_secondary))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.playlist_picker_track = None;
-                                        cx.notify();
-                                    }))
-                                    .child(lucide_icon("x", 13.0, rgb(pal.text_secondary)))
-                                    .child(text(self.language, "Kapat")),
+                                ui::kit::toggle_button(
+                                    "close-playlist-picker",
+                                    "x",
+                                    Some(text(self.language, "Kapat").into()),
+                                    false,
+                                    &pal,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.playlist_picker_track = None;
+                                    cx.notify();
+                                })),
                             ),
                     )
                     .when(!has_playlists, |card| {
                         card.child(
-                            div()
-                                .p(px(10.0))
+                            ui::kit::card(ui::kit::Surface::Container, &pal)
+                                .p(px(14.0))
                                 .text_size(px(12.0))
                                 .text_color(rgb(pal.text_secondary))
                                 .child(text(
@@ -2826,7 +2848,12 @@ impl NocturneApp {
                         card.child(
                             div()
                                 .id("playlist-picker-options")
-                                .max_h(px(350.0))
+                                // uniform_list'in kendi yüksekliği yok: yalnızca max_h ile
+                                // kap 0 px kalıyor ve liste hiç görünmüyordu. Satır sayısına
+                                // göre açık yükseklik, 350 px'te kaydırma.
+                                .h(px(
+                                    (self.user_playlists.len() as f32 * PICKER_ROW_H).min(350.0),
+                                ))
                                 .overflow_hidden()
                                 .child(
                                     uniform_list(
@@ -2840,7 +2867,7 @@ impl NocturneApp {
                                                         let Some(playlist) =
                                                             this.user_playlists.get(idx)
                                                         else {
-                                                            return div().id(idx).h(px(36.0));
+                                                            return div().id(idx).h(px(PICKER_ROW_H));
                                                         };
                                                         let id = playlist.id;
                                                         let title = playlist.title.clone();
@@ -2851,11 +2878,10 @@ impl NocturneApp {
                                                                         .into(),
                                                                 ))
                                                                 .w_full()
-                                                                .h(px(36.0))
-                                                                .px(px(10.0))
-                                                                .rounded(px(7.0))
-                                                                .bg(rgb(pal.bg_row))
-                                                                .hover(|s| s.bg(rgb(pal.bg_row_hover)))
+                                                                .h(px(PICKER_ROW_H))
+                                                                .px(px(12.0))
+                                                                .rounded(px(ui::kit::RADIUS_SM))
+                                                                .hover(|s| s.bg(rgb(pal.surface_highest)))
                                                                 .cursor_pointer()
                                                                 .flex()
                                                                 .items_center()
@@ -2880,7 +2906,7 @@ impl NocturneApp {
                                                                     div()
                                                                         .flex_1()
                                                                         .min_w(px(0.0))
-                                                                        .overflow_hidden()
+                                                                        .truncate()
                                                                         .child(title),
                                                                 )
                                                     })
@@ -2895,26 +2921,20 @@ impl NocturneApp {
                     })
                     .when_some(self.playlist_picker_track, move |card, track_id| {
                         card.child(
-                            div()
-                                .id("create-playlist-from-picker")
-                                .px(px(10.0))
-                                .py(px(9.0))
-                                .rounded(px(7.0))
-                                .bg(rgb(pal.bg_chip))
-                                .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .text_size(px(12.0))
-                                .text_color(rgb(pal.accent_bright))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.playlist_picker_track = None;
-                                    this.open_new_playlist_modal(Some(track_id));
-                                    cx.notify();
-                                }))
-                                .child(lucide_icon("plus", 14.0, rgb(pal.accent_bright)))
-                                .child(text(self.language, "Yeni çalma listesi oluştur")),
+                            ui::kit::button(
+                                "create-playlist-from-picker",
+                                ui::kit::ButtonVariant::Tonal,
+                                ui::kit::ControlSize::Medium,
+                                Some("plus"),
+                                text(self.language, "Yeni çalma listesi oluştur"),
+                                &pal,
+                            )
+                            .w_full()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.playlist_picker_track = None;
+                                this.open_new_playlist_modal(Some(track_id));
+                                cx.notify();
+                            })),
                         )
                     }),
             )
@@ -3252,14 +3272,6 @@ impl NocturneApp {
         self.stop_playback();
     }
 
-    fn format_time(sec: f64) -> String {
-        if !sec.is_finite() || sec <= 0.0 {
-            return "0:00".to_string();
-        }
-        let total = sec as u64;
-        format!("{}:{:02}", total / 60, total % 60)
-    }
-
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
@@ -3474,34 +3486,18 @@ impl NocturneApp {
         let is_active = active_cat.as_ref() == localized_category;
         let query = item.query;
         let label = item.label;
-        let text_col = rgb(if is_active {
-            pal.accent_soft_text
-        } else {
-            pal.text_secondary
-        });
-        div()
-            .id(item.id)
-            .px(px(10.0))
-            .py(px(8.0))
-            .rounded(px(7.0))
-            .bg(if is_active {
-                rgb(pal.bg_row_active)
-            } else {
-                rgba(0x00000000)
-            })
-            .hover(|s| s.bg(rgb(pal.bg_row_hover)))
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .text_size(px(12.5))
-            .text_color(text_col)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.trigger_search(query, &localized_category);
-                cx.notify();
-            }))
-            .child(lucide_icon("disc-3", 14.0, text_col))
-            .child(text(language, label))
+        ui::nav_row(
+            item.id,
+            "disc-3",
+            None,
+            text(language, label),
+            is_active,
+            pal,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.trigger_search(query, &localized_category);
+            cx.notify();
+        }))
     }
 
     fn activate_update_action(&mut self) {
@@ -3541,7 +3537,12 @@ impl NocturneApp {
         }
     }
 
-    fn render_home(&mut self, pal: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_home(
+        &mut self,
+        pal: ThemePalette,
+        grid_columns: u16,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let hour = chrono::Local::now().hour() as u8;
         let greeting = if hour < 6 {
             text(self.language, "İyi Geceler")
@@ -3582,129 +3583,124 @@ impl NocturneApp {
             |index: usize,
              (label, description, query): (&'static str, &'static str, &'static str)| {
                 let route_label = format!("{} • {}", text(language, "Keşfet"), label);
-                div()
-                    .id(ElementId::Name(format!("home-genre-{index}").into()))
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .min_h(px(72.0))
-                    .p(px(12.0))
-                    .rounded(px(10.0))
-                    .bg(rgb(pal.bg_panel))
-                    .border_1()
-                    .border_color(rgb(pal.border_subtle))
-                    .hover(|style| {
-                        style
-                            .bg(rgb(pal.bg_row_hover))
-                            .border_color(rgb(pal.accent_bright))
-                    })
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.0))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_home_genre(query, &route_label);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .w(px(38.0))
-                            .h(px(38.0))
-                            .flex_shrink_0()
-                            .rounded(px(8.0))
-                            .bg(Self::rgba_with_alpha(pal.accent_bright, 0x30))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(lucide_icon("disc-3", 17.0, rgb(pal.accent_bright))),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .h(px(16.0))
-                                    .overflow_hidden()
-                                    .text_size(px(13.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(pal.text_primary))
-                                    .child(text(language, label)),
-                            )
-                            .child(
-                                div()
-                                    .h(px(14.0))
-                                    .overflow_hidden()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(pal.text_secondary))
-                                    .child(text(language, description)),
-                            ),
-                    )
-            };
-        let render_home_playlist = |index: usize, playlist: &UserPlaylist| {
-            let playlist = playlist.clone();
-            let selected_playlist = playlist.clone();
-            div()
-                .id(ElementId::Name(
-                    format!("home-playlist-{}", playlist.id).into(),
-                ))
-                .flex_1()
+                // Kenarlıksız yüzey kartı: üzerine gelince bir ton açılır.
+                ui::kit::interactive_card(
+                    ElementId::Name(format!("home-genre-{index}").into()),
+                    ui::kit::Surface::Container,
+                    &pal,
+                )
                 .min_w(px(0.0))
-                .h(px(54.0))
-                .px(px(12.0))
-                .rounded(px(10.0))
-                .bg(rgb(pal.bg_panel))
-                .border_1()
-                .border_color(rgb(pal.border_subtle))
-                .hover(|style| style.bg(rgb(pal.bg_row_hover)))
-                .cursor_pointer()
+                .h(px(72.0))
+                .px(px(14.0))
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(px(10.0))
+                .gap(px(12.0))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_home_playlist(&selected_playlist, true);
+                    this.open_home_genre(query, &route_label);
                     cx.notify();
                 }))
+                .child(ui::kit::icon_tile(
+                    40.0,
+                    pal.primary_container,
+                    "disc-3",
+                    pal.on_primary_container,
+                ))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
                         .flex_1()
                         .min_w(px(0.0))
                         .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
                         .child(
                             div()
-                                .w(px(34.0))
-                                .h(px(34.0))
-                                .flex_shrink_0()
-                                .rounded(px(7.0))
-                                .bg(rgb(if index % 2 == 0 {
-                                    pal.accent
-                                } else {
-                                    pal.bg_chip
-                                }))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(lucide_icon("list-music", 16.0, rgb(pal.text_primary))),
+                                .w_full()
+                                .truncate()
+                                .text_size(px(ui::TEXT_CARD_TITLE))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(pal.text_primary))
+                                .child(text(language, label)),
                         )
                         .child(
                             div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .overflow_hidden()
-                                .text_size(px(12.5))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(pal.text_primary))
-                                .child(playlist.title.clone()),
+                                .w_full()
+                                .truncate()
+                                .text_size(px(ui::TEXT_CARD_SUBTITLE))
+                                .text_color(rgb(pal.text_secondary))
+                                .child(text(language, description)),
                         ),
                 )
-                .child(lucide_icon("play-filled", 13.0, rgb(pal.accent_bright)).flex_shrink_0())
+            };
+        // Hızlı erişim kartının ortak gövdesi: simge kutusu, başlık (+ sayı), oynat işareti.
+        let quick_access_body = |tile: gpui::Div, title: String, count: Option<u32>| {
+            div()
+                .w_full()
+                .h_full()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(tile)
+                // Başlık + parça sayısı: aynı adlı listeler (ör. iki
+                // "Favorite Songs") kartlarda ayırt edilebilsin.
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_size(px(ui::TEXT_CARD_TITLE))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(pal.text_primary))
+                                .child(title),
+                        )
+                        .when_some(count.filter(|n| *n > 0), |col, n| {
+                            col.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_size(px(ui::TEXT_CARD_SUBTITLE))
+                                    .font_features(ui::tabular_nums())
+                                    .text_color(rgb(pal.text_muted))
+                                    .child(lucide_icon("music", 11.0, rgb(pal.text_muted)))
+                                    .child(format!("{n}")),
+                            )
+                        }),
+                )
+                .child(ui::kit::play_badge(28.0, &pal))
+        };
+        let render_home_playlist = |index: usize, playlist: &UserPlaylist| {
+            let playlist = playlist.clone();
+            let selected_playlist = playlist.clone();
+            let (tile_bg, tile_fg) = if index % 2 == 0 {
+                (pal.primary_container, pal.on_primary_container)
+            } else {
+                (pal.surface_high, pal.text_secondary)
+            };
+            ui::kit::interactive_card(
+                ElementId::Name(format!("home-playlist-{}", playlist.id).into()),
+                ui::kit::Surface::Container,
+                &pal,
+            )
+            .min_w(px(0.0))
+            .h(px(ui::TRACK_ROW_HEIGHT + 4.0))
+            .pl(px(10.0))
+            .pr(px(12.0))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_home_playlist(&selected_playlist, true);
+                cx.notify();
+            }))
+            .child(quick_access_body(
+                ui::kit::icon_tile(ui::COVER_TILE, tile_bg, "list-music", tile_fg),
+                playlist.title.clone(),
+                Some(playlist.nb_tracks),
+            ))
         };
 
         let scroll_bounds = self.home_scroll_handle.bounds();
@@ -3725,448 +3721,332 @@ impl NocturneApp {
             0.0
         };
 
+        // Karşılama kartı: vurgu tonundan kart yüzeyine yumuşak geçiş, kenarlıksız.
+        let hero_from = ui::kit::solid(crate::theme::mix(pal.surface_container, pal.accent, 0.42));
+        let hero_to = ui::kit::solid(pal.surface_container);
         let content = div()
             .id("home-content-stack")
             .flex()
             .flex_col()
             .w_full()
             .h_auto()
-            .gap(px(20.0))
+            .gap(px(ui::SECTION_GAP))
             .pb(px(48.0))
             .child(
                 div()
                     .relative()
                     .w_full()
                     .h_auto()
-                    .p(px(24.0))
-                    .rounded(px(16.0))
-                    .bg(Self::rgba_with_alpha(pal.accent, 0x35))
-                    .border_1()
-                    .border_color(rgb(pal.border_strong))
+                    .px(px(28.0))
+                    .py(px(26.0))
+                    .rounded(px(ui::kit::RADIUS_LG + 4.0))
+                    .bg(gpui::linear_gradient(
+                        110.0,
+                        gpui::linear_color_stop(rgba(hero_from), 0.0),
+                        gpui::linear_color_stop(rgba(hero_to), 1.0),
+                    ))
+                    .shadow(ui::kit::elevation(1))
+                    // Dar orta panelde düğme metnin altına iner; ikisi asla çakışmaz.
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(16.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(220.0))
                             .flex()
                             .flex_col()
-                            .gap(px(8.0))
+                            .gap(px(6.0))
                             .child(
                                 div()
-                                    .text_size(px(29.0))
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(30.0))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(rgb(pal.text_primary))
                                     .child(greeting),
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(13.5))
                                     .text_color(rgb(pal.text_secondary))
                                     .child(text(self.language, "Müziğin, kendi ritminde.")),
                             )
                             .child(
                                 div()
-                                    .mt(px(3.0))
+                                    .mt(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
                                     .text_size(px(11.5))
-                                    .text_color(rgb(pal.accent_soft_text))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(pal.on_primary_container))
+                                    .child(lucide_icon(
+                                        "headphones",
+                                        13.0,
+                                        rgb(pal.on_primary_container),
+                                    ))
                                     .child(engine_summary),
                             ),
                     )
                     .child(
-                        div()
-                            .id("home-quick-shuffle")
-                            .px(px(15.0))
-                            .py(px(10.0))
-                            .rounded(px(9.0))
-                            .bg(rgb(pal.accent))
-                            .hover(|style| style.bg(rgb(pal.accent_bright)))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .text_size(px(12.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(pal.text_primary))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.quick_shuffle_home();
-                                cx.notify();
-                            }))
-                            .child(lucide_icon("shuffle", 14.0, rgb(pal.text_primary)))
-                            .child(text(self.language, "Hızlı Karışık Çal")),
+                        ui::kit::button(
+                            "home-quick-shuffle",
+                            ui::kit::ButtonVariant::Filled,
+                            ui::kit::ControlSize::Medium,
+                            Some("shuffle"),
+                            text(self.language, "Hızlı Karışık Çal"),
+                            &pal,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.quick_shuffle_home();
+                            cx.notify();
+                        })),
                     ),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(17.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(pal.text_primary))
-                                    .child(text(self.language, "Hızlı Erişim")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(pal.text_muted))
-                                    .child(text(self.language, "Çalma listelerin")),
-                            ),
-                    )
+                ui::kit::section()
+                    .child(ui::kit::section_header(
+                        text(self.language, "Hızlı Erişim"),
+                        Some(text(self.language, "Çalma listelerin").into()),
+                        &pal,
+                    ))
                     .when(self.user_playlists.is_empty(), |container| {
                         container.child(
-                            div()
-                                .p(px(12.0))
-                                .rounded(px(9.0))
-                                .bg(rgb(pal.bg_panel))
-                                .border_1()
-                                .border_color(rgb(pal.border_subtle))
+                            ui::kit::card(ui::kit::Surface::Container, &pal)
+                                .p(px(14.0))
                                 .text_size(px(12.0))
                                 .text_color(rgb(pal.text_secondary))
                                 .child(text(self.language, "Kişisel listelerin burada görünecek.")),
                         )
                     })
+                    // Hızlı erişim: "Beğenilen Şarkılar" + en fazla 5 liste.
+                    // Boş hücreler ızgara tarafından korunur; dolgu div'lerine gerek yok.
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
+                            .grid()
+                            .grid_cols(grid_columns)
                             .w_full()
-                            .gap(px(10.0))
+                            .gap(px(ui::CARD_GAP))
                             .child(
-                                div()
-                                    .flex()
-                                    .w_full()
-                                    .gap(px(10.0))
-                                    .child(
-                                        div()
-                                            .id("home-loved-tracks")
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .h(px(54.0))
-                                            .px(px(12.0))
-                                            .rounded(px(10.0))
-                                            .bg(rgb(pal.bg_panel))
-                                            .border_1()
-                                            .border_color(rgb(pal.border_subtle))
-                                            .hover(|style| style.bg(rgb(pal.bg_row_hover)))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(10.0))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.open_home_loved_tracks();
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(10.0))
-                                                    .flex_1()
-                                                    .min_w(px(0.0))
-                                                    .overflow_hidden()
-                                                    .child(
-                                                        div()
-                                                            .w(px(34.0))
-                                                            .h(px(34.0))
-                                                            .flex_shrink_0()
-                                                            .rounded(px(7.0))
-                                                            .bg(Self::rgba_with_alpha(
-                                                                pal.accent, 0x30,
-                                                            ))
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .child(lucide_icon(
-                                                                "heart-filled",
-                                                                16.0,
-                                                                rgb(pal.accent_bright),
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w(px(0.0))
-                                                            .overflow_hidden()
-                                                            .text_size(px(12.5))
-                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                            .text_color(rgb(pal.text_primary))
-                                                            .child(text(
-                                                                self.language,
-                                                                "Beğenilen Şarkılar",
-                                                            )),
-                                                    ),
-                                            )
-                                            .child(
-                                                lucide_icon(
-                                                    "play-filled",
-                                                    13.0,
-                                                    rgb(pal.accent_bright),
-                                                )
-                                                .flex_shrink_0(),
-                                            ),
-                                    )
-                                    .children(self.user_playlists.iter().take(2).enumerate().map(
-                                        |(index, playlist)| render_home_playlist(index, playlist),
-                                    ))
-                                    .when(self.user_playlists.is_empty(), |row| {
-                                        row.child(div().flex_1().min_w(px(0.0)))
-                                            .child(div().flex_1().min_w(px(0.0)))
-                                    })
-                                    .when(self.user_playlists.len() == 1, |row| {
-                                        row.child(div().flex_1().min_w(px(0.0)))
-                                    }),
-                            )
-                            .when(self.user_playlists.len() > 2, |grid| {
-                                grid.child(
-                                    div()
-                                        .flex()
-                                        .w_full()
-                                        .gap(px(10.0))
-                                        .children(
-                                            self.user_playlists
-                                                .iter()
-                                                .skip(2)
-                                                .take(3)
-                                                .enumerate()
-                                                .map(|(index, playlist)| {
-                                                    render_home_playlist(index + 2, playlist)
-                                                }),
-                                        )
-                                        .when(self.user_playlists.len() == 3, |row| {
-                                            row.child(div().flex_1().min_w(px(0.0)))
-                                                .child(div().flex_1().min_w(px(0.0)))
-                                        })
-                                        .when(self.user_playlists.len() == 4, |row| {
-                                            row.child(div().flex_1().min_w(px(0.0)))
-                                        }),
+                                ui::kit::interactive_card(
+                                    "home-loved-tracks",
+                                    ui::kit::Surface::Container,
+                                    &pal,
                                 )
-                            }),
+                                .min_w(px(0.0))
+                                .h(px(ui::TRACK_ROW_HEIGHT + 4.0))
+                                .pl(px(10.0))
+                                .pr(px(12.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_home_loved_tracks();
+                                    cx.notify();
+                                }))
+                                .child(quick_access_body(
+                                    ui::kit::icon_tile(
+                                        ui::COVER_TILE,
+                                        pal.primary_container,
+                                        "heart-filled",
+                                        pal.accent_bright,
+                                    ),
+                                    text(self.language, "Beğenilen Şarkılar"),
+                                    None,
+                                )),
+                            )
+                            .children(
+                                self.user_playlists
+                                    .iter()
+                                    .take(5)
+                                    .enumerate()
+                                    .map(|(index, playlist)| render_home_playlist(index, playlist)),
+                            ),
                     ),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .gap(px(10.0))
+                ui::kit::section()
+                    .child(ui::kit::section_header(
+                        text(self.language, "Türler ve Ruh Halleri"),
+                        None,
+                        &pal,
+                    ))
                     .child(
                         div()
+                            .grid()
+                            .grid_cols(grid_columns)
                             .w_full()
-                            .text_size(px(17.0))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(pal.text_primary))
-                            .child(text(self.language, "Türler ve Ruh Halleri")),
-                    )
-                    .child(
-                        div().flex().w_full().gap(px(10.0)).children(
-                            genre_data[..3]
-                                .iter()
-                                .enumerate()
-                                .map(|(index, genre)| render_genre_card(index, *genre)),
-                        ),
-                    )
-                    .child(
-                        div().flex().w_full().gap(px(10.0)).children(
-                            genre_data[3..]
-                                .iter()
-                                .enumerate()
-                                .map(|(index, genre)| render_genre_card(index + 3, *genre)),
-                        ),
+                            .gap(px(ui::CARD_GAP))
+                            .children(
+                                genre_data
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(index, genre)| render_genre_card(index, *genre)),
+                            ),
                     ),
             )
+            // Öne çıkan parçalar: tek bir gruplu liste kartı (Material liste).
             .child(
-                div()
-                    .flex()
-                    .h_auto()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(17.0))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(pal.text_primary))
-                            .child(text(self.language, "Öne Çıkan Parçalar")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(pal.text_muted))
-                            .child(if self.home_tracks_loading {
+                ui::kit::section()
+                    .child(ui::kit::section_header(
+                        text(self.language, "Öne Çıkan Parçalar"),
+                        Some(
+                            if self.home_tracks_loading {
                                 text(self.language, "Öneriler yükleniyor...")
                             } else {
                                 text(self.language, "Deezer listelerinden")
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .h_auto()
-                    .gap(px(6.0))
-                    .children(self.home_tracks.iter().take(20).enumerate().map(
-                        |(index, track)| {
-                            let track_id = track.id;
-                            let title = track.title.clone();
-                            let artist = track.artist.name.clone();
-                            let album = track.album.title.clone();
-                            let subtitle = if album.is_empty() {
-                                artist
-                            } else {
-                                format!("{artist} • {album}")
-                            };
-                            let cover_url = track.album.best_cover_url();
-                            let thumb_path = self.thumb_cache.get(cover_url).cloned();
-                            let has_thumb = thumb_path.is_some();
-                            let track_entity = cx.entity();
-                            let favorite_entity = cx.entity();
-                            let playlist_entity = cx.entity();
-                            let liked = self.liked_track_ids.contains(&track_id);
-                            div()
-                                .id(ElementId::Name(format!("home-track-{track_id}").into()))
+                            }
+                            .into(),
+                        ),
+                        &pal,
+                    ))
+                    .when(!self.home_tracks.is_empty(), |section| {
+                        section.child(
+                            ui::kit::card(ui::kit::Surface::Container, &pal)
                                 .w_full()
-                                .h(px(54.0))
-                                .flex_shrink_0()
-                                .px(px(12.0))
-                                .rounded(px(8.0))
-                                .hover(|style| style.bg(rgb(pal.bg_row_hover)))
-                                .cursor_pointer()
+                                .p(px(6.0))
                                 .flex()
-                                .items_center()
-                                .gap(px(10.0))
-                                .on_click(move |_, _, cx| {
-                                    let _ = track_entity.update(cx, |this, cx| {
-                                        let tracks = this.home_tracks.clone();
-                                        this.start_from_track_list(&tracks, index, false);
-                                        cx.notify();
-                                    });
-                                })
-                                .child(
-                                    div()
-                                        .w(px(38.0))
-                                        .h(px(38.0))
-                                        .rounded(px(6.0))
-                                        .bg(rgb(pal.bg_chip))
-                                        .overflow_hidden()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .when_some(thumb_path, |cover_box, path| {
-                                            cover_box.child(img(path).size_full())
-                                        })
-                                        .when(!has_thumb, |cover_box| {
-                                            cover_box.child(lucide_icon(
-                                                "music",
-                                                15.0,
-                                                rgb(pal.text_muted),
+                                .flex_col()
+                                .gap(px(2.0))
+                                .children(self.home_tracks.iter().take(20).enumerate().map(
+                                    |(index, track)| {
+                                        let track_id = track.id;
+                                        let title = track.title.clone();
+                                        let artist = track.artist.name.clone();
+                                        let album = track.album.title.clone();
+                                        let subtitle = if album.is_empty() {
+                                            artist
+                                        } else {
+                                            format!("{artist} • {album}")
+                                        };
+                                        let cover_url = track.album.best_cover_url();
+                                        let thumb_path = self.thumb_cache.get(cover_url).cloned();
+                                        let has_thumb = thumb_path.is_some();
+                                        let track_entity = cx.entity();
+                                        let favorite_entity = cx.entity();
+                                        let playlist_entity = cx.entity();
+                                        let liked = self.liked_track_ids.contains(&track_id);
+                                        div()
+                                            .id(ElementId::Name(
+                                                format!("home-track-{track_id}").into(),
                                             ))
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(3.0))
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(rgb(pal.text_primary))
-                                                .child(title),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.5))
-                                                .text_color(rgb(pal.text_muted))
-                                                .child(subtitle),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(10.0))
-                                        .child(
-                                            div()
-                                                .min_w(px(38.0))
-                                                .text_right()
-                                                .text_size(px(12.0))
-                                                .text_color(rgb(pal.text_secondary))
-                                                .child(Self::format_time(track.duration as f64)),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(ElementId::Name(
-                                                    format!("home-favorite-{track_id}").into(),
-                                                ))
-                                                .p(px(6.0))
-                                                .rounded(px(6.0))
-                                                .hover(|style| style.bg(rgb(pal.bg_chip_hover)))
-                                                .cursor_pointer()
-                                                .on_click(move |_, _, cx| {
-                                                    let _ =
-                                                        favorite_entity.update(cx, |this, cx| {
-                                                            cx.stop_propagation();
-                                                            this.toggle_search_track_favorite(
-                                                                track_id,
-                                                            );
-                                                            cx.notify();
-                                                        });
-                                                })
-                                                .child(lucide_icon(
-                                                    if liked { "heart-filled" } else { "heart" },
-                                                    14.0,
-                                                    rgb(if liked {
-                                                        pal.accent_bright
-                                                    } else {
-                                                        pal.text_muted
+                                            .w_full()
+                                            .h(px(ui::TRACK_ROW_HEIGHT))
+                                            .flex_shrink_0()
+                                            .px(px(8.0))
+                                            .rounded(px(ui::kit::RADIUS_SM))
+                                            .hover(|style| style.bg(rgb(pal.surface_high)))
+                                            .active(|style| style.bg(rgb(pal.surface_highest)))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(ui::TRACK_ROW_INNER_GAP + 1.0))
+                                            .on_click(move |_, _, cx| {
+                                                let _ = track_entity.update(cx, |this, cx| {
+                                                    let tracks = this.home_tracks.clone();
+                                                    this.start_from_track_list(
+                                                        &tracks, index, false,
+                                                    );
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .child(
+                                                div()
+                                                    .w(px(ui::COVER_ROW + 2.0))
+                                                    .h(px(ui::COVER_ROW + 2.0))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(6.0))
+                                                    .bg(rgb(pal.surface_high))
+                                                    .overflow_hidden()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .when_some(thumb_path, |cover_box, path| {
+                                                        cover_box.child(img(path).size_full())
+                                                    })
+                                                    .when(!has_thumb, |cover_box| {
+                                                        cover_box.child(lucide_icon(
+                                                            "music",
+                                                            15.0,
+                                                            rgb(pal.text_muted),
+                                                        ))
                                                     }),
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(ElementId::Name(
-                                                    format!("home-add-{track_id}").into(),
-                                                ))
-                                                .p(px(6.0))
-                                                .rounded(px(6.0))
-                                                .hover(|style| style.bg(rgb(pal.bg_chip_hover)))
-                                                .cursor_pointer()
-                                                .on_click(move |_, _, cx| {
-                                                    let _ =
-                                                        playlist_entity.update(cx, |this, cx| {
-                                                            cx.stop_propagation();
-                                                            this.open_track_playlist_picker(
-                                                                track_id,
+                                            )
+                                            .child(ui::track_text_block(
+                                                title,
+                                                subtitle,
+                                                rgb(pal.text_primary),
+                                                rgb(pal.text_secondary),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        ui::duration_label(
+                                                            track.duration as f64,
+                                                            rgb(pal.text_muted),
+                                                        )
+                                                        .mr(px(6.0)),
+                                                    )
+                                                    .child(
+                                                        ui::kit::icon_button_tinted(
+                                                            ElementId::Name(
+                                                                format!("home-favorite-{track_id}")
+                                                                    .into(),
+                                                            ),
+                                                            if liked { "heart-filled" } else { "heart" },
+                                                            ui::kit::CONTROL_SM,
+                                                            if liked {
+                                                                pal.accent_bright
+                                                            } else {
+                                                                pal.text_secondary
+                                                            },
+                                                            &pal,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            let _ = favorite_entity.update(
+                                                                cx,
+                                                                |this, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.toggle_search_track_favorite(
+                                                                        track_id,
+                                                                    );
+                                                                    cx.notify();
+                                                                },
                                                             );
-                                                            cx.notify();
-                                                        });
-                                                })
-                                                .child(lucide_icon(
-                                                    "list-plus",
-                                                    14.0,
-                                                    rgb(pal.text_muted),
-                                                )),
-                                        ),
-                                )
-                        },
-                    )),
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        ui::kit::icon_button(
+                                                            ElementId::Name(
+                                                                format!("home-add-{track_id}").into(),
+                                                            ),
+                                                            "list-plus",
+                                                            ui::kit::CONTROL_SM,
+                                                            ui::kit::IconButtonStyle::Standard,
+                                                            &pal,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            let _ = playlist_entity.update(
+                                                                cx,
+                                                                |this, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.open_track_playlist_picker(
+                                                                        track_id,
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            );
+                                                        }),
+                                                    ),
+                                            )
+                                    },
+                                )),
+                        )
+                    }),
             );
 
         div()
@@ -4185,7 +4065,7 @@ impl NocturneApp {
                     .min_h(px(0.0))
                     .w_full()
                     .overflow_y_scroll()
-                    .p(px(20.0))
+                    .p(px(ui::HOME_CONTENT_PAD))
                     .track_scroll(&self.home_scroll_handle)
                     .child(content),
             )
@@ -4226,10 +4106,17 @@ impl Render for NocturneApp {
         let can_back = self.can_navigate_back();
         let can_forward = self.can_navigate_forward();
 
-        let progress_ratio = if self.state.duration > 0.0 {
+        let progress_ratio = if let Some(ratio) = self.seek_drag_ratio {
+            ratio
+        } else if self.state.duration > 0.0 {
             (self.state.current_time / self.state.duration).clamp(0.0, 1.0) as f32
         } else {
             0.0
+        };
+        // Sürüklerken geçen süre etiketi önizleme konumunu gösterir.
+        let shown_time = match self.seek_drag_ratio {
+            Some(ratio) => ratio as f64 * self.state.duration,
+            None => self.state.current_time,
         };
 
         let title_text = if self.state.title.is_empty() {
@@ -4251,8 +4138,16 @@ impl Render for NocturneApp {
         };
 
         let win_width: f32 = window.viewport_size().width.into();
-        let seek_bar_width = (win_width - 148.0).max(200.0);
-        let volume_slider_right = win_width - 24.0;
+        let win_height: f32 = window.viewport_size().height.into();
+        // Dar pencerede ana sayfa ızgaraları 3 yerine 2 sütuna iner.
+        let home_grid_columns = ui::home_grid_columns(win_width);
+        // Dar pencerede üst çubuk düğmeleri yalnızca simgeye iner.
+        let compact_topbar = win_width < ui::TOPBAR_COMPACT_BELOW;
+        // Dar orta panelde "Karışık Çal" yalnızca simgeye iner.
+        let compact_page_actions =
+            ui::centre_content_width(win_width) < ui::PAGE_ACTIONS_COMPACT_BELOW;
+        // Alt çubuk isabet hesapları; düzen sabitleri ui.rs içinde.
+        let volume_slider_right = ui::volume_slider_right(win_width);
         let effective_volume = if self.muted {
             0.0
         } else {
@@ -4296,6 +4191,12 @@ impl Render for NocturneApp {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_move(cx.listener(move |this, evt: &MouseMoveEvent, _, cx| {
+                if this.seek_drag_ratio.is_some() {
+                    // Sürükleme önizlemesi: yalnız görünüm; arama bırakınca yapılır.
+                    let move_x: f32 = evt.position.x.into();
+                    this.seek_drag_ratio = Some(ui::seek_ratio_at(move_x, win_width));
+                    cx.notify();
+                }
                 if this.volume_dragging {
                     let move_x: f32 = evt.position.x.into();
                     this.set_volume_from_mouse_x(move_x, volume_slider_right);
@@ -4311,6 +4212,10 @@ impl Render for NocturneApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     let mut should_notify = false;
+                    if let Some(ratio) = this.seek_drag_ratio.take() {
+                        this.commit_seek(ratio);
+                        should_notify = true;
+                    }
                     if this.track_list_scrollbar_dragging {
                         this.track_list_scrollbar_dragging = false;
                         should_notify = true;
@@ -4343,25 +4248,17 @@ impl Render for NocturneApp {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(pal.bg_root))
+            // Sayfa zemini: yüzen paneller bunun üzerinde durur.
+            .bg(rgb(pal.surface))
             .text_color(rgb(pal.text_primary))
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(210.0))
-                    .bg(Self::rgba_with_alpha(ambient_hex, 0x1E)),
-            )
             // 1. ÜST AUDIOPHILE DURUM, TEMA VE ARAMA BARI
+            // 32 px kontroller; arama hapı dar pencerede sıkışmayı üstlenir,
+            // panel düğmeleri dar pencerede yalnızca simgeye iner.
             .child(
                 div()
-                    .h(px(52.0))
+                    .h(px(ui::TOPBAR_H))
                     .px(px(16.0))
-                    .bg(Self::rgba_with_alpha(pal.bg_topbar, 0xE8))
-                    .border_b_1()
-                    .border_color(rgb(pal.border_subtle))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -4369,8 +4266,9 @@ impl Render for NocturneApp {
                     .child(
                         div()
                             .flex()
+                            .flex_shrink_0()
                             .items_center()
-                            .gap(px(10.0))
+                            .gap(px(12.0))
                             .child(
                                 div()
                                     .font_weight(gpui::FontWeight::BOLD)
@@ -4382,141 +4280,104 @@ impl Render for NocturneApp {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .id("nav-history-back")
-                                            .w(px(26.0))
-                                            .h(px(26.0))
-                                            .rounded(px(6.0))
-                                            .bg(rgb(pal.bg_chip))
-                                            .border_1()
-                                            .border_color(if can_back {
-                                                rgb(pal.border_strong)
-                                            } else {
-                                                rgb(pal.border_subtle)
-                                            })
-                                            .when(can_back, |btn| {
-                                                btn.hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.navigate_back();
-                                                        cx.notify();
-                                                    }))
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(lucide_icon(
-                                                "chevron-left",
-                                                14.0,
-                                                rgb(if can_back {
-                                                    pal.text_primary
-                                                } else {
-                                                    pal.text_muted
-                                                }),
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("nav-history-forward")
-                                            .w(px(26.0))
-                                            .h(px(26.0))
-                                            .rounded(px(6.0))
-                                            .bg(rgb(pal.bg_chip))
-                                            .border_1()
-                                            .border_color(if can_forward {
-                                                rgb(pal.border_strong)
-                                            } else {
-                                                rgb(pal.border_subtle)
-                                            })
-                                            .when(can_forward, |btn| {
-                                                btn.hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.navigate_forward();
-                                                        cx.notify();
-                                                    }))
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(lucide_icon(
-                                                "chevron-right",
-                                                14.0,
-                                                rgb(if can_forward {
-                                                    pal.text_primary
-                                                } else {
-                                                    pal.text_muted
-                                                }),
-                                            )),
-                                    ),
+                                    .gap(px(2.0))
+                                    .child(if can_back {
+                                        ui::kit::icon_button(
+                                            "nav-history-back",
+                                            "chevron-left",
+                                            ui::kit::CONTROL_SM,
+                                            ui::kit::IconButtonStyle::Standard,
+                                            &pal,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.navigate_back();
+                                            cx.notify();
+                                        }))
+                                    } else {
+                                        ui::kit::icon_button_disabled(
+                                            "nav-history-back",
+                                            "chevron-left",
+                                            ui::kit::CONTROL_SM,
+                                            &pal,
+                                        )
+                                    })
+                                    .child(if can_forward {
+                                        ui::kit::icon_button(
+                                            "nav-history-forward",
+                                            "chevron-right",
+                                            ui::kit::CONTROL_SM,
+                                            ui::kit::IconButtonStyle::Standard,
+                                            &pal,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.navigate_forward();
+                                            cx.notify();
+                                        }))
+                                    } else {
+                                        ui::kit::icon_button_disabled(
+                                            "nav-history-forward",
+                                            "chevron-right",
+                                            ui::kit::CONTROL_SM,
+                                            &pal,
+                                        )
+                                    }),
                             )
                             .child(
-                                div()
-                                    .id("status-badge-pill")
-                                    .px(px(9.0))
-                                    .py(px(3.5))
-                                    .rounded(px(6.0))
-                                    .bg(if self.audio_diag.exclusive_verified {
-                                        rgb(0x113024)
-                                    } else {
-                                        rgb(pal.bg_chip)
-                                    })
-                                    .border_1()
-                                    .border_color(if self.audio_diag.exclusive_verified {
-                                        rgb(0x10B981)
-                                    } else {
-                                        rgb(pal.border_strong)
-                                    })
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .text_size(px(11.0))
-                                    .text_color(if self.audio_diag.exclusive_verified {
-                                        rgb(0xA7F3D0)
-                                    } else {
-                                        rgb(pal.text_secondary)
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.search_focused = false;
-                                        this.settings_modal_open = true;
-                                        Self::spawn_device_scan(this.bg_tx.clone());
-                                        cx.notify();
-                                    }))
-                                    .child(lucide_icon(
-                                        "headphones",
-                                        12.0,
-                                        rgb(if self.audio_diag.exclusive_verified {
-                                            0xA7F3D0
-                                        } else {
-                                            pal.text_secondary
-                                        }),
-                                    ))
-                                    .flex_shrink_0()
-                                    .child(text(self.language, &self.audio_diag.badge)),
+                                // Ses durumu: doğrulanmış özel modda başarı tonunda.
+                                if self.audio_diag.exclusive_verified {
+                                    ui::kit::button(
+                                        "status-badge-pill",
+                                        ui::kit::ButtonVariant::Success,
+                                        ui::kit::ControlSize::Small,
+                                        Some("headphones"),
+                                        text(self.language, &self.audio_diag.badge),
+                                        &pal,
+                                    )
+                                } else {
+                                    ui::kit::chip(
+                                        "status-badge-pill",
+                                        Some("headphones"),
+                                        text(self.language, &self.audio_diag.badge),
+                                        false,
+                                        &pal,
+                                    )
+                                }
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.search_focused = false;
+                                    this.settings_modal_open = true;
+                                    Self::spawn_device_scan(this.bg_tx.clone());
+                                    cx.notify();
+                                })),
                             ),
                     )
                     .child(
                         div()
                             .id("search-box")
                             .flex_1()
-                            .max_w(px(360.0))
-                            .h(px(33.0))
-                            .px(px(10.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(pal.bg_panel))
+                            // Dar pencerede üst çubuktaki sıkışmayı arama kutusu üstlenir.
+                            .min_w(px(0.0))
+                            .max_w(px(420.0))
+                            .h(px(ui::kit::CONTROL_SM + 4.0))
+                            .pl(px(14.0))
+                            .pr(px(6.0))
+                            .rounded(px(ui::kit::RADIUS_FULL))
+                            .bg(rgb(if self.search_focused {
+                                pal.surface_highest
+                            } else {
+                                pal.surface_high
+                            }))
+                            // Kenarlık her zaman 1 px: odaklanınca boyut değişmez, yalnız renk.
                             .border_1()
                             .border_color(if self.search_focused {
-                                rgb(pal.accent)
+                                rgb(pal.accent_bright)
                             } else {
-                                rgb(pal.border_strong)
+                                rgba(ui::kit::TRANSPARENT)
                             })
+                            .hover(|s| s.bg(rgb(pal.surface_highest)))
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(7.0))
+                            .gap(px(8.0))
                             .cursor_text()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if this.new_playlist_open {
@@ -4529,15 +4390,41 @@ impl Render for NocturneApp {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_1()
+                                    .min_w(px(0.0))
                                     .items_center()
-                                    .gap(px(7.0))
+                                    .gap(px(8.0))
                                     .overflow_hidden()
-                                    .child(lucide_icon("search", 13.5, rgb(pal.text_muted)))
+                                    .child(
+                                        lucide_icon(
+                                            "search",
+                                            15.0,
+                                            rgb(if self.search_focused {
+                                                pal.accent_bright
+                                            } else {
+                                                pal.text_secondary
+                                            }),
+                                        )
+                                        .flex_shrink_0(),
+                                    )
                                     .child(
                                         div()
-                                            .text_size(px(12.0))
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            // Yazarken imleç ("|") sonda görünür kalsın diye
+                                            // başından, yer tutucu metinde sonundan kesilir.
+                                            .map(|t| {
+                                                if self.search_query.is_empty() {
+                                                    t.text_ellipsis()
+                                                } else {
+                                                    t.text_ellipsis_start()
+                                                }
+                                            })
+                                            .text_size(px(12.5))
                                             .text_color(if self.search_query.is_empty() {
-                                                rgb(pal.text_muted)
+                                                rgb(pal.text_secondary)
                                             } else {
                                                 rgb(pal.text_primary)
                                             })
@@ -4546,232 +4433,164 @@ impl Render for NocturneApp {
                             )
                             .when(!self.search_query.is_empty(), |box_div| {
                                 box_div.child(
-                                    div()
-                                        .id("clear-search-btn")
-                                        .p(px(3.0))
-                                        .rounded(px(4.0))
-                                        .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.search_query.clear();
-                                            cx.notify();
-                                        }))
-                                        .child(lucide_icon("x", 12.5, rgb(pal.text_secondary))),
+                                    ui::kit::icon_button(
+                                        "clear-search-btn",
+                                        "x",
+                                        24.0,
+                                        ui::kit::IconButtonStyle::Standard,
+                                        &pal,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.search_query.clear();
+                                        cx.notify();
+                                    })),
                                 )
                             }),
                     )
                     .child(
                         div()
                             .flex()
+                            .flex_shrink_0()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(4.0))
                             .when_some(update_action_label, |bar, label| {
                                 bar.child(
-                                    div()
-                                        .id("topbar-update-available")
-                                        .px(px(10.0))
-                                        .py(px(5.0))
-                                        .rounded(px(6.0))
-                                        .bg(rgb(0x166534))
-                                        .border_1()
-                                        .border_color(rgb(0x22C55E))
-                                        .hover(|s| s.bg(rgb(0x15803D)))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .text_size(px(11.5))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xECFDF5))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.search_focused = false;
-                                            this.activate_update_action();
-                                            cx.notify();
-                                        }))
-                                        .child(lucide_icon(
-                                            "download",
-                                            13.5,
-                                            rgb(0xECFDF5),
-                                        ))
-                                        .child(label),
+                                    ui::kit::button(
+                                        "topbar-update-available",
+                                        ui::kit::ButtonVariant::Success,
+                                        ui::kit::ControlSize::Small,
+                                        Some("download"),
+                                        label,
+                                        &pal,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.search_focused = false;
+                                        this.activate_update_action();
+                                        cx.notify();
+                                    })),
                                 )
                             })
                             .child(
-                                div()
-                                    .id("quick-theme-cycle")
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgb(pal.bg_chip))
-                                    .border_1()
-                                    .border_color(rgb(pal.border_strong))
-                                    .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(pal.accent_bright))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.search_focused = false;
-                                        this.theme_id = this.theme_id.next();
-                                        this.save_config();
-                                        cx.notify();
-                                    }))
-                                    .child(lucide_icon("palette", 13.5, rgb(pal.accent_bright)))
-                                    .child(self.theme_id.label()),
+                                ui::kit::toggle_button(
+                                    "quick-theme-cycle",
+                                    "palette",
+                                    (!compact_topbar).then(|| self.theme_id.label().into()),
+                                    false,
+                                    &pal,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.search_focused = false;
+                                    this.theme_id = this.theme_id.next();
+                                    this.save_config();
+                                    cx.notify();
+                                })),
                             )
                             .child(
-                                div()
-                                    .id("toggle-lyrics-drawer")
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .bg(if self.lyrics_drawer_open {
-                                        rgb(pal.accent)
-                                    } else {
-                                        rgb(pal.bg_chip)
-                                    })
-                                    .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(pal.text_primary))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.search_focused = false;
-                                        this.lyrics_drawer_open = !this.lyrics_drawer_open;
-                                        if this.lyrics_drawer_open {
-                                            this.queue_drawer_open = false;
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(lucide_icon("music", 13.5, rgb(pal.text_primary)))
-                                    .child(text(self.language, "Sözler")),
+                                ui::kit::toggle_button(
+                                    "toggle-lyrics-drawer",
+                                    "music",
+                                    (!compact_topbar).then(|| text(self.language, "Sözler").into()),
+                                    self.lyrics_drawer_open,
+                                    &pal,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.search_focused = false;
+                                    this.lyrics_drawer_open = !this.lyrics_drawer_open;
+                                    if this.lyrics_drawer_open {
+                                        this.queue_drawer_open = false;
+                                    }
+                                    cx.notify();
+                                })),
                             )
                             .child(
-                                div()
-                                    .id("toggle-queue-drawer")
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .bg(if self.queue_drawer_open {
-                                        rgb(pal.accent)
+                                ui::kit::toggle_button(
+                                    "toggle-queue-drawer",
+                                    "list-music",
+                                    Some(if compact_topbar {
+                                        // Dar pencerede yalnız simge + sayı.
+                                        format!("{}", self.queue.len()).into()
                                     } else {
-                                        rgb(pal.bg_chip)
-                                    })
-                                    .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(pal.text_primary))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.search_focused = false;
-                                        this.queue_drawer_open = !this.queue_drawer_open;
-                                        if this.queue_drawer_open {
-                                            this.lyrics_drawer_open = false;
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(lucide_icon("list-music", 13.5, rgb(pal.text_primary)))
-                                    .child(format!(
-                                        "{} ({})",
-                                        text(self.language, "Sıra"),
-                                        self.queue.len()
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("open-unified-settings")
-                                    .px(px(11.0))
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .bg(if self.settings_modal_open {
-                                        rgb(pal.accent)
-                                    } else {
-                                        rgb(pal.bg_chip)
-                                    })
-                                    .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .text_size(px(11.5))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(pal.text_primary))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.search_focused = false;
-                                        this.settings_modal_open = !this.settings_modal_open;
-                                        if this.settings_modal_open {
-                                            Self::spawn_device_scan(this.bg_tx.clone());
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(lucide_icon("settings", 13.5, rgb(pal.text_primary)))
-                                    .child(text(self.language, "Ayarlar")),
-                            )
-                            .child(
-                                div()
-                                    .id("toggle-deezer-web")
-                                    .px(px(11.0))
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .bg(if self.login_window_open {
-                                        rgb(pal.accent)
-                                    } else {
-                                        rgb(pal.bg_chip)
-                                    })
-                                    .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(pal.text_primary))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.search_focused = false;
-                                        this.login_window_open =
-                                            this.engine.toggle_login_window();
-                                        cx.notify();
-                                    }))
-                                    .child(lucide_icon(
-                                        if self.login_window_open {
-                                            "log-out"
-                                        } else {
-                                            "circle-user-round"
-                                        },
-                                        13.5,
-                                        rgb(pal.text_primary),
-                                    ))
-                                    .child(if self.login_window_open {
-                                        text(self.language, "Oturumu Gizle")
-                                    } else {
-                                        text(self.language, "Deezer Oturumu")
+                                        format!(
+                                            "{} ({})",
+                                            text(self.language, "Sıra"),
+                                            self.queue.len()
+                                        )
+                                        .into()
                                     }),
+                                    self.queue_drawer_open,
+                                    &pal,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.search_focused = false;
+                                    this.queue_drawer_open = !this.queue_drawer_open;
+                                    if this.queue_drawer_open {
+                                        this.lyrics_drawer_open = false;
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                ui::kit::toggle_button(
+                                    "open-unified-settings",
+                                    "settings",
+                                    (!compact_topbar).then(|| text(self.language, "Ayarlar").into()),
+                                    self.settings_modal_open,
+                                    &pal,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.search_focused = false;
+                                    this.settings_modal_open = !this.settings_modal_open;
+                                    if this.settings_modal_open {
+                                        Self::spawn_device_scan(this.bg_tx.clone());
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                ui::kit::toggle_button(
+                                    "toggle-deezer-web",
+                                    if self.login_window_open {
+                                        "log-out"
+                                    } else {
+                                        "circle-user-round"
+                                    },
+                                    (!compact_topbar).then(|| {
+                                        if self.login_window_open {
+                                            text(self.language, "Oturumu Gizle")
+                                        } else {
+                                            text(self.language, "Deezer Oturumu")
+                                        }
+                                        .into()
+                                    }),
+                                    self.login_window_open,
+                                    &pal,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.search_focused = false;
+                                    this.login_window_open =
+                                        this.engine.toggle_login_window();
+                                    cx.notify();
+                                })),
                             ),
                     ),
             )
             // ARAMA GEÇMİŞİ HIZLI ERİŞİM
             .when(!self.search_history.is_empty(), |root| {
                 root.child(
+                    // Material öneri çipleri; sığmayanlar sağda kırpılır.
                     div()
-                        .h(px(34.0))
+                        .h(px(40.0))
                         .px(px(16.0))
-                        .bg(Self::rgba_with_alpha(pal.bg_topbar, 0xE8))
-                        .border_b_1()
-                        .border_color(rgb(pal.border_subtle))
+                        .pb(px(6.0))
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(px(7.0))
+                        .gap(px(8.0))
                         .overflow_hidden()
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .text_size(px(10.5))
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .text_color(rgb(pal.text_muted))
@@ -4781,132 +4600,76 @@ impl Render for NocturneApp {
                             |(idx, entry)| {
                                 let query = entry.clone();
                                 let label = entry.clone();
-                                div()
-                                    .id(ElementId::Name(format!("search-history-{idx}").into()))
-                                    .px(px(9.0))
-                                    .py(px(3.5))
-                                    .rounded(px(6.0))
-                                    .bg(rgb(pal.bg_chip))
-                                    .border_1()
-                                    .border_color(rgb(pal.border_strong))
-                                    .hover(|s| s.bg(rgb(pal.accent)))
-                                    .cursor_pointer()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(pal.accent_soft_text))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.use_history_query(query.clone());
-                                        cx.notify();
-                                    }))
-                                    .child(label)
+                                ui::kit::chip(
+                                    ElementId::Name(format!("search-history-{idx}").into()),
+                                    Some("search"),
+                                    label,
+                                    false,
+                                    &pal,
+                                )
+                                .max_w(px(220.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.use_history_query(query.clone());
+                                    cx.notify();
+                                }))
                             },
                         )),
                 )
             })
-            // 2. ORTA ÇALIŞMA ALANI
+            // 2. ORTA ÇALIŞMA ALANI: sayfa zemini üzerinde üç yüzen panel.
             .child(
                 div()
                     .flex_1()
+                    .min_h(px(0.0))
                     .flex()
+                    .p(px(ui::PANE_GAP))
+                    .pt(px(0.0))
+                    .gap(px(ui::PANE_GAP))
                     .overflow_hidden()
                     // SOL KENAR ÇUBUĞU
                     .child(
-                        div()
+                        ui::kit::pane(&pal)
                             .id("left-sidebar-scroll")
-                            .w(px(225.0))
-                            .p(px(14.0))
-                            .bg(Self::rgba_with_alpha(pal.bg_sidebar, 0xE6))
-                            .border_r_1()
-                            .border_color(rgb(pal.border_subtle))
+                            .w(px(ui::SIDEBAR_W))
+                            .flex_shrink_0()
+                            .p(px(12.0))
                             .flex()
                             .flex_col()
-                            .gap(px(5.0))
+                            .gap(px(2.0))
                             .overflow_y_scroll()
+                            .child(ui::kit::overline(text(self.language, "KİTAPLIĞIM"), &pal))
                             .child(
-                                div()
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .text_size(px(10.5))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(pal.text_muted))
-                                    .child(text(self.language, "KİTAPLIĞIM")),
+                                ui::nav_row(
+                                    "nav-home",
+                                    "home",
+                                    None,
+                                    text(self.language, "Ana Sayfa"),
+                                    is_home,
+                                    pal,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.apply_route(BrowseRoute::Home, true);
+                                    cx.notify();
+                                })),
                             )
                             .child(
-                                div()
-                                    .id("nav-home")
-                                    .px(px(10.0))
-                                    .py(px(8.0))
-                                    .rounded(px(7.0))
-                                    .bg(if is_home {
-                                        rgb(pal.bg_row_active)
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .hover(|style| style.bg(rgb(pal.bg_row_hover)))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .text_size(px(12.5))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(if is_home {
-                                        pal.accent_bright
-                                    } else {
-                                        pal.text_secondary
-                                    }))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.apply_route(BrowseRoute::Home, true);
-                                        cx.notify();
-                                    }))
-                                    .child(lucide_icon(
-                                        "home",
-                                        14.0,
-                                        rgb(if is_home {
-                                            pal.accent_bright
-                                        } else {
-                                            pal.text_secondary
-                                        }),
-                                    ))
-                                    .child(text(self.language, "Ana Sayfa")),
+                                // Kalp ikonu her durumda vurgu renginde kalır.
+                                ui::nav_row(
+                                    "nav-loved-tracks",
+                                    "heart-filled",
+                                    Some(rgb(pal.accent_bright)),
+                                    text(self.language, "Beğenilen Şarkılar"),
+                                    loved_active,
+                                    pal,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_loved_tracks();
+                                    cx.notify();
+                                })),
                             )
                             .child(
-                                div()
-                                    .id("nav-loved-tracks")
-                                    .px(px(10.0))
-                                    .py(px(8.0))
-                                    .rounded(px(7.0))
-                                    .bg(if loved_active {
-                                        rgb(pal.bg_row_active)
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .hover(|s| s.bg(rgb(pal.bg_row_hover)))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .text_size(px(12.5))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(pal.accent_bright))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_loved_tracks();
-                                        cx.notify();
-                                    }))
-                                    .child(lucide_icon(
-                                        "heart-filled",
-                                        14.0,
-                                        rgb(pal.accent_bright),
-                                    ))
-                                    .child(text(self.language, "Beğenilen Şarkılar")),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(8.0))
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .text_size(px(10.5))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(pal.text_muted))
-                                    .child(text(self.language, "HIZLI KATEGORİLER")),
+                                ui::kit::overline(text(self.language, "HIZLI KATEGORİLER"), &pal)
+                                    .mt(px(14.0)),
                             )
                             .child(Self::nav_item(
                                 &NAV_PHONK,
@@ -4943,71 +4706,57 @@ impl Render for NocturneApp {
                                 self.language,
                                 cx,
                             ))
+                            // Bölüm başlığı: soluk etiket + sıkışık tonlu "+" (yeni liste) ve yenile.
                             .child(
                                 div()
-                                    .mt(px(12.0))
-                                    .px(px(10.0))
-                                    .py(px(4.0))
+                                    .mt(px(14.0))
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(6.0))
                                     .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(rgb(pal.text_muted))
-                                            .child(text(self.language, "ÇALMA LİSTELERİM")),
+                                        ui::kit::overline(
+                                            text(self.language, "ÇALMA LİSTELERİM"),
+                                            &pal,
+                                        )
+                                        .flex_shrink_1()
+                                        .min_w(px(0.0))
+                                        .overflow_hidden()
+                                        .text_ellipsis(),
                                     )
                                     .child(
                                         div()
                                             .flex()
+                                            .flex_shrink_0()
                                             .items_center()
-                                            .gap(px(4.0))
+                                            .gap(px(2.0))
                                             .child(
-                                                div()
-                                                    .id("new-playlist-btn")
-                                                    .flex()
-                                                    .px(px(6.0))
-                                                    .py(px(2.5))
-                                                    .rounded(px(4.0))
-                                                    .bg(rgb(pal.bg_chip))
-                                                    .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                                    .cursor_pointer()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(3.0))
-                                                    .text_size(px(10.0))
-                                                    .text_color(rgb(pal.accent_bright))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.open_new_playlist_modal(None);
-                                                        cx.notify();
-                                                    }))
-                                                    .child(lucide_icon(
-                                                        "plus",
-                                                        11.0,
-                                                        rgb(pal.accent_bright),
-                                                    ))
-                                                    .child(text(self.language, "Yeni")),
+                                                // 225 px kenar çubuğunda etiketli "+ Yeni" başlığı
+                                                // kırpıyordu; yuvarlak tonlu "+" başlığı tam bırakır.
+                                                ui::kit::icon_button(
+                                                    "new-playlist-btn",
+                                                    "plus",
+                                                    ui::kit::CONTROL_XS,
+                                                    ui::kit::IconButtonStyle::Tonal,
+                                                    &pal,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_new_playlist_modal(None);
+                                                    cx.notify();
+                                                })),
                                             )
                                             .child(
-                                                div()
-                                                    .id("refresh-playlists-btn")
-                                                    .p(px(4.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(rgb(pal.bg_chip))
-                                                    .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                                    .cursor_pointer()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .on_click(cx.listener(|this, _, _, _| {
-                                                        this.engine.refresh_playlists();
-                                                    }))
-                                                    .child(lucide_icon(
-                                                        "refresh-cw",
-                                                        11.0,
-                                                        rgb(pal.accent_bright),
-                                                    )),
+                                                ui::kit::icon_button(
+                                                    "refresh-playlists-btn",
+                                                    "refresh-cw",
+                                                    ui::kit::CONTROL_XS,
+                                                    ui::kit::IconButtonStyle::Standard,
+                                                    &pal,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, _| {
+                                                    this.engine.refresh_playlists();
+                                                })),
                                             ),
                                     ),
                             )
@@ -5017,199 +4766,220 @@ impl Render for NocturneApp {
                                 let is_sel = self.selected_playlist_id == Some(pl.id);
                                 let confirming_delete = matches!(self.delete_confirm_playlist, Some((id, _)) if id == pl.id);
                                 let row_language = self.language;
-                                let pl_color = rgb(if is_sel {
-                                    pal.accent_soft_text
-                                } else {
-                                    pal.text_secondary
-                                });
-                                div()
-                                    .id(ElementId::Name(format!("user-pl-{i}-{}", pl.id).into()))
-                                    .px(px(10.0))
-                                    .py(px(7.0))
-                                    .rounded(px(7.0))
-                                    .bg(if is_sel {
-                                        rgb(pal.bg_row_active)
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .hover(|s| s.bg(rgb(pal.bg_row_hover)))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.0))
+                                let pl_color = rgb(ui::nav_text_color(is_sel, &pal));
+                                // Gezinme haplarıyla aynı kabuk: 36 px, etkinken ton kabında.
+                                ui::nav_pill(
+                                    ElementId::Name(format!("user-pl-{i}-{}", pl.id).into()),
+                                    is_sel,
+                                    pal,
+                                )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_playlist(&pl_clone);
                                         cx.notify();
                                     }))
+                                    // Sol: ikon + başlık (uzun başlık "…" ile kesilir).
                                     .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(7.0))
-                                            .overflow_hidden()
-                                            .child(lucide_icon("list-music", 13.0, pl_color))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.0))
-                                                    .text_color(pl_color)
-                                                    .child(pl.title.clone()),
-                                            ),
+                                        lucide_icon("list-music", ui::NAV_ICON, pl_color)
+                                            .flex_shrink_0(),
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .child(pl.title.clone()),
+                                    )
+                                    // Sağ: parça sayısı + sil düğmesi asla küçülmez.
+                                    .child(
+                                        div()
                                             .flex()
+                                            .flex_shrink_0()
                                             .items_center()
-                                            .gap(px(5.0))
+                                            .gap(px(4.0))
                                             .when(pl.nb_tracks > 0, |right| {
                                                 right.child(
                                                     div()
+                                                        .whitespace_nowrap()
+                                                        .font_features(ui::tabular_nums())
+                                                        .font_weight(gpui::FontWeight::NORMAL)
                                                         .text_size(px(10.5))
-                                                        .text_color(rgb(pal.text_muted))
+                                                        .text_color(rgb(if is_sel {
+                                                            pal.text_secondary
+                                                        } else {
+                                                            pal.text_muted
+                                                        }))
                                                         .child(format!("{}", pl.nb_tracks)),
                                                 )
                                             })
                                             .child(
-                                                div()
-                                                    .id(ElementId::Name(
+                                                ui::kit::delete_confirm_button(
+                                                    ElementId::Name(
                                                         format!("delete-pl-{i}-{pl_id}").into(),
-                                                    ))
-                                                    .px(px(4.0))
-                                                    .py(px(2.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(if confirming_delete {
-                                                        rgb(0x7A1F26)
-                                                    } else {
-                                                        rgba(0x00000000)
-                                                    })
-                                                    .hover(|s| s.bg(rgb(0x5A2128)))
-                                                    .cursor_pointer()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .text_size(px(10.0))
-                                                    .text_color(if confirming_delete {
-                                                        rgb(0xFFB4B4)
-                                                    } else {
-                                                        rgb(pal.text_muted)
-                                                    })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.request_delete_playlist(pl_id);
-                                                        cx.notify();
-                                                    }))
-                                                    .when(confirming_delete, |btn| {
-                                                        btn.child(text(row_language, "Sil?"))
-                                                    })
-                                                    .when(!confirming_delete, |btn| {
-                                                        btn.child(lucide_icon(
-                                                            "trash-2",
-                                                            11.5,
-                                                            rgb(pal.text_muted),
-                                                        ))
-                                                    }),
+                                                    ),
+                                                    confirming_delete,
+                                                    text(row_language, "Sil?"),
+                                                    &pal,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.request_delete_playlist(pl_id);
+                                                    cx.notify();
+                                                })),
                                             ),
                                     )
                             })),
                     )
                     // ORTA ŞARKI LİSTESİ / DETAY GÖRÜNÜMÜ
                     .child(
-                        div()
+                        ui::kit::pane(&pal)
+                            .relative()
                             .flex_1()
+                            // İçeriğin asgari genişliği (kesilmeyen tek satırlık metinler)
+                            // orta paneli genişletip sağ paneli pencere dışına itmesin.
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            // Kapak rengindeki ortam ışığı yalnızca orta panelin arkasında,
+                            // aşağı doğru şeffaflaşarak (sert kenar çizgisi olmadan).
+                            // Mutlak konumlu olduğu için akışı ve boşlukları etkilemez.
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(ui::AMBIENT_BAND_H))
+                                    .bg(gpui::linear_gradient(
+                                        180.0,
+                                        gpui::linear_color_stop(
+                                            Self::rgba_with_alpha(ambient_hex, 0x26),
+                                            0.0,
+                                        ),
+                                        gpui::linear_color_stop(
+                                            Self::rgba_with_alpha(ambient_hex, 0x00),
+                                            1.0,
+                                        ),
+                                    )),
+                            )
                             .when(!is_home, |panel| {
                                 panel
                                     .p(px(20.0))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(12.0))
+                                    .gap(px(14.0))
                                     .overflow_hidden()
                             })
                             .when(is_home, |panel| {
-                                panel.child(self.render_home(pal, cx))
+                                panel.child(self.render_home(pal, home_grid_columns, cx))
                             })
+                            // Sayfa başlığı: büyük başlık + parça sayısı; sağda dolu
+                            // "Tümünü Çal" ve tonlu "Karışık Çal". Başlık kesilir,
+                            // düğmeler küçülmez; dar panelde çakışma olmaz.
                             .when(!is_home, |panel| panel.child(
                                 div()
                                     .flex()
+                                    .flex_shrink_0()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(10.0))
+                                    .gap(px(16.0))
+                                    .pb(px(4.0))
                                     .child(
                                         div()
-                                            .text_size(px(19.0))
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .child(self.active_category.clone()),
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .truncate()
+                                                    .text_size(px(22.0))
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(rgb(pal.text_primary))
+                                                    .child(self.active_category.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .text_size(px(12.0))
+                                                    .font_features(ui::tabular_nums())
+                                                    .text_color(rgb(pal.text_secondary))
+                                                    .when(self.is_searching, |sub| {
+                                                        sub.text_color(rgb(pal.accent_bright))
+                                                            .child(text(self.language, "Yükleniyor..."))
+                                                    })
+                                                    .when(!self.is_searching, |sub| {
+                                                        sub.child(lucide_icon(
+                                                            "music",
+                                                            12.0,
+                                                            rgb(pal.text_muted),
+                                                        ))
+                                                        .child(format!(
+                                                            "{}{}",
+                                                            self.tracks.len(),
+                                                            if self.next_page_url.is_some() {
+                                                                "+"
+                                                            } else {
+                                                                ""
+                                                            }
+                                                        ))
+                                                    }),
+                                            ),
                                     )
                                     .child(
                                         div()
                                             .flex()
+                                            .flex_shrink_0()
                                             .items_center()
                                             .gap(px(8.0))
                                             .when(!self.tracks.is_empty(), |bar| {
                                                 bar.child(
-                                                    div()
-                                                        .id("play-all-list-btn")
-                                                        .px(px(13.0))
-                                                        .py(px(6.0))
-                                                        .rounded(px(7.0))
-                                                        .bg(rgb(pal.accent))
-                                                        .hover(|s| s.bg(rgb(pal.accent_bright)))
-                                                        .cursor_pointer()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(6.0))
-                                                        .text_size(px(12.0))
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(pal.text_primary))
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.start_from_current_list(0, false);
-                                                            cx.notify();
-                                                        }))
-                                                        .child(lucide_icon(
-                                                            "play-filled",
-                                                            13.0,
-                                                            rgb(pal.text_primary),
-                                                        ))
-                                                        .child(text(self.language, "Tümünü Çal")),
+                                                    ui::kit::button(
+                                                        "play-all-list-btn",
+                                                        ui::kit::ButtonVariant::Filled,
+                                                        ui::kit::ControlSize::Medium,
+                                                        Some("play-filled"),
+                                                        text(self.language, "Tümünü Çal"),
+                                                        &pal,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.start_from_current_list(0, false);
+                                                        cx.notify();
+                                                    })),
                                                 )
                                                 .child(
-                                                    div()
-                                                        .id("shuffle-all-list-btn")
-                                                        .px(px(12.0))
-                                                        .py(px(6.0))
-                                                        .rounded(px(7.0))
-                                                        .bg(rgb(pal.bg_chip))
-                                                        .border_1()
-                                                        .border_color(rgb(pal.border_strong))
-                                                        .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                                        .cursor_pointer()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(6.0))
-                                                        .text_size(px(12.0))
-                                                        .text_color(rgb(pal.accent_soft_text))
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.start_from_current_list(0, true);
-                                                            cx.notify();
-                                                        }))
-                                                        .child(lucide_icon(
+                                                    if compact_page_actions {
+                                                        ui::kit::icon_button(
+                                                            "shuffle-all-list-btn",
                                                             "shuffle",
-                                                            13.0,
-                                                            rgb(pal.accent_soft_text),
-                                                        ))
-                                                        .child(text(self.language, "Karışık Çal")),
-                                                )
-                                            })
-                                            .when(self.is_searching, |d| {
-                                                d.child(
-                                                    div()
-                                                        .text_size(px(12.0))
-                                                        .text_color(rgb(pal.accent_bright))
-                                                        .child(text(self.language, "Yükleniyor...")),
+                                                            ui::kit::CONTROL_MD,
+                                                            ui::kit::IconButtonStyle::Tonal,
+                                                            &pal,
+                                                        )
+                                                    } else {
+                                                        ui::kit::button(
+                                                            "shuffle-all-list-btn",
+                                                            ui::kit::ButtonVariant::Tonal,
+                                                            ui::kit::ControlSize::Medium,
+                                                            Some("shuffle"),
+                                                            text(self.language, "Karışık Çal"),
+                                                            &pal,
+                                                        )
+                                                    }
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.start_from_current_list(0, true);
+                                                        cx.notify();
+                                                    })),
                                                 )
                                             }),
                                     )),
                             )
-                            .child(
+                            // Ana sayfada liste çizilmez: aksi halde gizli uniform_list her
+                            // karede satır üretip ölçer ve küçük resim ister. Kaydırma tutamacı
+                            // `self` içinde kalır; ertelenen scroll_to_item listeye dönünce uygulanır.
+                            .when(!is_home, |panel| panel.child(
                                 div()
                                     .id("track-list-scroll")
                                     .relative()
@@ -5232,25 +5002,30 @@ impl Render for NocturneApp {
                                                                 return div()
                                                                     .id("load-more-search-wrapper")
                                                                     .w_full()
-                                                                    .h(px(59.0))
-                                                                    .pb(px(5.0))
+                                                                    .h(px(ui::TRACK_ROW_SLOT))
+                                                                    .pb(px(ui::TRACK_ROW_GAP))
                                                                     .child(
                                                                         div()
                                                                     .id("load-more-search-btn")
                                                                     .w_full()
-                                                                    .h(px(54.0))
-                                                                    .rounded(px(8.0))
-                                                                    .bg(rgb(pal.bg_chip))
-                                                                    .border_1()
-                                                                    .border_color(rgb(pal.border_strong))
-                                                                    .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
+                                                                    .h(px(ui::TRACK_ROW_HEIGHT))
+                                                                    .rounded(px(ui::kit::RADIUS_MD))
+                                                                    .bg(rgb(pal.surface_container))
+                                                                    .hover(|s| s.bg(rgb(pal.surface_high)))
+                                                                    .active(|s| s.bg(rgb(pal.surface_highest)))
                                                                     .cursor_pointer()
                                                                     .flex()
                                                                     .items_center()
                                                                     .justify_center()
-                                                                    .text_size(px(11.5))
+                                                                    .gap(px(8.0))
+                                                                    .text_size(px(12.5))
                                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                    .text_color(rgb(pal.accent_soft_text))
+                                                                    .text_color(rgb(pal.accent_bright))
+                                                                    .child(lucide_icon(
+                                                                        "chevron-down",
+                                                                        15.0,
+                                                                        rgb(pal.accent_bright),
+                                                                    ))
                                                                     .on_click(move |_, _, cx| {
                                                                         let _ = action_entity.update(cx, |this, cx| {
                                                                             this.load_more_search();
@@ -5267,7 +5042,9 @@ impl Render for NocturneApp {
                                                             let Some(track) =
                                                                 this.tracks.get(idx).cloned()
                                                             else {
-                                                                return div().id(idx).h(px(54.0));
+                                                                return div()
+                                                                    .id(idx)
+                                                                    .h(px(ui::TRACK_ROW_SLOT));
                                                             };
                                                             this.request_thumbnail(
                                                                 &track.album.cover_medium,
@@ -5278,7 +5055,7 @@ impl Render for NocturneApp {
                                             let album_clone = track.album.clone();
                                             let t_artist = track.artist.name.clone();
                                             let t_album = track.album.title.clone();
-                                            let t_dur = Self::format_time(track.duration as f64);
+                                            let t_dur_sec = track.duration as f64;
                                             let is_current = active_queue_id == track_id;
                                             let is_liked = this.liked_track_ids.contains(&track_id);
                                             let thumb_path = this
@@ -5291,6 +5068,34 @@ impl Render for NocturneApp {
                                             let favorite_entity = app_entity.clone();
                                             let playlist_entity = app_entity.clone();
                                             let remove_entity = app_entity.clone();
+                                            // Kenarlıksız satır: çalan parça ton kabında, diğerleri
+                                            // saydam ve üzerine gelince bir ton açılır.
+                                            let (row_bg, row_hover, row_pressed) = if is_current {
+                                                (
+                                                    ui::kit::solid(pal.primary_container),
+                                                    ui::kit::legible_state_layer(
+                                                        pal.primary_container,
+                                                        pal.on_primary_container,
+                                                        ui::kit::STATE_HOVER,
+                                                    ),
+                                                    ui::kit::legible_state_layer(
+                                                        pal.primary_container,
+                                                        pal.on_primary_container,
+                                                        ui::kit::STATE_PRESSED,
+                                                    ),
+                                                )
+                                            } else {
+                                                (
+                                                    ui::kit::TRANSPARENT,
+                                                    ui::kit::solid(pal.surface_container),
+                                                    ui::kit::solid(pal.surface_high),
+                                                )
+                                            };
+                                            let meta_color = if is_current {
+                                                pal.text_secondary
+                                            } else {
+                                                pal.text_muted
+                                            };
 
                                             div()
                                                 .id(ElementId::Name(
@@ -5298,29 +5103,20 @@ impl Render for NocturneApp {
                                                         .into(),
                                                 ))
                                                 .w_full()
-                                                .h(px(59.0))
-                                                .pb(px(5.0))
+                                                .h(px(ui::TRACK_ROW_SLOT))
+                                                .pb(px(ui::TRACK_ROW_GAP))
                                                 .child(
                                                     div()
                                                 .id(ElementId::Name(
                                                     format!("track-row-{idx}-{track_id}").into(),
                                                 ))
                                                 .w_full()
-                                                .h(px(54.0))
-                                                .px(px(13.0))
-                                                .rounded(px(9.0))
-                                                .bg(if is_current {
-                                                    rgb(pal.bg_row_active)
-                                                } else {
-                                                    Self::rgba_with_alpha(pal.bg_row, 0xD8)
-                                                })
-                                                .border_1()
-                                                .border_color(if is_current {
-                                                    rgb(pal.accent)
-                                                } else {
-                                                    rgb(pal.border_subtle)
-                                                })
-                                                .hover(|s| s.bg(rgb(pal.bg_row_hover)))
+                                                .h(px(ui::TRACK_ROW_HEIGHT))
+                                                .px(px(ui::TRACK_ROW_PAD_X))
+                                                .rounded(px(ui::kit::RADIUS_MD))
+                                                .bg(rgba(row_bg))
+                                                .hover(move |s| s.bg(rgba(row_hover)))
+                                                .active(move |s| s.bg(rgba(row_pressed)))
                                                 .cursor_pointer()
                                                 .flex()
                                                 .items_center()
@@ -5339,20 +5135,22 @@ impl Render for NocturneApp {
                                                         .min_w(px(0.0))
                                                         .overflow_hidden()
                                                         .items_center()
-                                                        .gap(px(11.0))
+                                                        .gap(px(ui::TRACK_ROW_INNER_GAP))
                                                         .child(
                                                             div()
-                                                                .w(px(22.0))
+                                                                .w(px(ui::TRACK_INDEX_WIDTH))
+                                                                .flex_shrink_0()
                                                                 .flex()
                                                                 .items_center()
                                                                 .justify_center()
                                                                 .text_size(px(12.0))
+                                                                .font_features(ui::tabular_nums())
                                                                 .text_color(rgb(pal.text_muted))
                                                                 .when(is_current, |cell| {
                                                                     cell.child(lucide_icon(
                                                                         "play-filled",
                                                                         13.0,
-                                                                        rgb(pal.accent_bright),
+                                                                        rgb(pal.on_primary_container),
                                                                     ))
                                                                 })
                                                                 .when(!is_current, |cell| {
@@ -5364,16 +5162,11 @@ impl Render for NocturneApp {
                                                         )
                                                         .child(
                                                             div()
-                                                                .w(px(38.0))
-                                                                .h(px(38.0))
+                                                                .w(px(ui::COVER_ROW))
+                                                                .h(px(ui::COVER_ROW))
+                                                                .flex_shrink_0()
                                                                 .rounded(px(6.0))
-                                                                .bg(rgb(pal.bg_panel))
-                                                                .border_1()
-                                                                .border_color(if is_current {
-                                                                    rgb(pal.accent)
-                                                                } else {
-                                                                    rgb(pal.border_subtle)
-                                                                })
+                                                                .bg(rgb(pal.surface_high))
                                                                 .overflow_hidden()
                                                                 .flex()
                                                                 .items_center()
@@ -5401,36 +5194,17 @@ impl Render for NocturneApp {
                                                                     },
                                                                 ),
                                                         )
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .min_w(px(0.0))
-                                                                .overflow_hidden()
-                                                                .flex()
-                                                                .flex_col()
-                                                                .gap(px(2.0))
-                                                                .child(
+                                                        .child(ui::track_text_block(
+                                                            t_title,
+                                                                    // Sanatçı ve albüm ayrı tıklanabilir
+                                                                    // bağlantılar; her biri kendi içinde
+                                                                    // "…" ile kesilir, "•" hiç küçülmez.
                                                                     div()
-                                                                        .text_size(px(13.0))
-                                                                        .font_weight(
-                                                                            gpui::FontWeight::SEMIBOLD,
-                                                                        )
-                                                                        .text_color(if is_current {
-                                                                            rgb(pal.accent_soft_text)
-                                                                        } else {
-                                                                            rgb(pal.text_primary)
-                                                                        })
-                                                                        .child(t_title),
-                                                                )
-                                                                .child(
-                                                                    div()
+                                                                        .w_full()
+                                                                        .min_w(px(0.0))
                                                                         .flex()
                                                                         .items_center()
                                                                         .gap(px(6.0))
-                                                                        .text_size(px(11.5))
-                                                                        .text_color(rgb(
-                                                                            pal.text_secondary,
-                                                                        ))
                                                                         .child(
                                                                             div()
                                                                                 .id(ElementId::Name(
@@ -5439,6 +5213,8 @@ impl Render for NocturneApp {
                                                                                     )
                                                                                     .into(),
                                                                                 ))
+                                                                                .min_w(px(0.0))
+                                                                                .truncate()
                                                                                 .hover(|s| {
                                                                                     s.text_color(rgb(
                                                                                         pal.accent_bright,
@@ -5456,7 +5232,7 @@ impl Render for NocturneApp {
                                                                         .when(
                                                                             !t_album.is_empty(),
                                                                             |sub| {
-                                                                                sub.child("•").child(
+                                                                                sub.child(div().flex_shrink_0().child("•")).child(
                                                                                     div()
                                                                                         .id(ElementId::Name(
                                                                                             format!(
@@ -5464,6 +5240,8 @@ impl Render for NocturneApp {
                                                                                             )
                                                                                             .into(),
                                                                                         ))
+                                                                                        .min_w(px(0.0))
+                                                                                        .truncate()
                                                                                         .hover(|s| {
                                                                                             s.text_color(rgb(
                                                                                                 pal.accent_bright,
@@ -5480,121 +5258,86 @@ impl Render for NocturneApp {
                                                                                 )
                                                                             },
                                                                         ),
-                                                                ),
-                                                        ),
+                                                            if is_current {
+                                                                rgb(pal.on_primary_container)
+                                                            } else {
+                                                                rgb(pal.text_primary)
+                                                            },
+                                                            rgb(pal.text_secondary),
+                                                        )),
                                                 )
                                                 .child(
                                                     div()
                                                         .flex()
                                                         .flex_shrink_0()
                                                         .items_center()
-                                                        .gap(px(8.0))
+                                                        .gap(px(2.0))
                                                         .child(
-                                                            div()
-                                                                .flex_shrink_0()
-                                                                .text_size(px(12.0))
-                                                                .text_color(rgb(pal.text_muted))
-                                                                .child(t_dur),
+                                                            ui::duration_label(
+                                                                t_dur_sec,
+                                                                rgb(meta_color),
+                                                            )
+                                                            .mr(px(6.0)),
                                                         )
                                                         .child(
-                                                            div()
-                                                                .id(ElementId::Name(format!("favorite-track-{track_id}").into()))
-                                                                .flex_shrink_0()
-                                                                .w(px(28.0))
-                                                                .h(px(26.0))
-                                                                .rounded(px(6.0))
-                                                                .bg(rgb(if is_liked { pal.bg_row_active } else { pal.bg_chip }))
-                                                                .border_1()
-                                                                .border_color(if is_liked {
-                                                                    rgb(pal.accent)
+                                                            ui::kit::icon_button_tinted(
+                                                                ElementId::Name(format!("favorite-track-{track_id}").into()),
+                                                                if is_liked { "heart-filled" } else { "heart" },
+                                                                ui::kit::CONTROL_SM,
+                                                                if is_liked {
+                                                                    pal.accent_bright
                                                                 } else {
-                                                                    rgba(0x00000000)
-                                                                })
-                                                                .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                                                .cursor_pointer()
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_center()
-                                                                .on_click(move |_, _, cx| {
-                                                                    let _ = favorite_entity.update(cx, |this, cx| {
-                                                                        cx.stop_propagation();
-                                                                        this.toggle_search_track_favorite(track_id);
-                                                                        cx.notify();
-                                                                    });
-                                                                })
-                                                                .child(lucide_icon(
-                                                                    if is_liked {
-                                                                        "heart-filled"
-                                                                    } else {
-                                                                        "heart"
-                                                                    },
-                                                                    14.0,
-                                                                    rgb(if is_liked {
-                                                                        pal.accent_bright
-                                                                    } else {
-                                                                        pal.accent_soft_text
-                                                                    }),
-                                                                )),
+                                                                    pal.text_secondary
+                                                                },
+                                                                &pal,
+                                                            )
+                                                            .on_click(move |_, _, cx| {
+                                                                let _ = favorite_entity.update(cx, |this, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.toggle_search_track_favorite(track_id);
+                                                                    cx.notify();
+                                                                });
+                                                            }),
                                                         )
                                                         .child(
-                                                            div()
-                                                                .id(ElementId::Name(format!("playlist-add-track-{track_id}").into()))
-                                                                .flex_shrink_0()
-                                                                .w(px(28.0))
-                                                                .h(px(26.0))
-                                                                .rounded(px(6.0))
-                                                                .bg(rgb(pal.bg_chip))
-                                                                .hover(|s| s.bg(rgb(pal.accent)))
-                                                                .cursor_pointer()
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_center()
-                                                                .on_click(move |_, _, cx| {
-                                                                    let _ = playlist_entity.update(cx, |this, cx| {
-                                                                        cx.stop_propagation();
-                                                                        this.open_track_playlist_picker(track_id);
-                                                                        cx.notify();
-                                                                    });
-                                                                })
-                                                                .child(lucide_icon(
-                                                                    "list-plus",
-                                                                    14.0,
-                                                                    rgb(pal.accent_soft_text),
-                                                                )),
+                                                            ui::kit::icon_button(
+                                                                ElementId::Name(format!("playlist-add-track-{track_id}").into()),
+                                                                "list-plus",
+                                                                ui::kit::CONTROL_SM,
+                                                                ui::kit::IconButtonStyle::Standard,
+                                                                &pal,
+                                                            )
+                                                            .on_click(move |_, _, cx| {
+                                                                let _ = playlist_entity.update(cx, |this, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.open_track_playlist_picker(track_id);
+                                                                    cx.notify();
+                                                                });
+                                                            }),
                                                         )
                                                         .when(in_playlist_view, |actions| {
                                                             actions.child(
-                                                                div()
-                                                                    .id(ElementId::Name(
+                                                                ui::kit::icon_button(
+                                                                    ElementId::Name(
                                                                         format!(
                                                                             "playlist-remove-track-{idx}-{track_id}"
                                                                         )
                                                                         .into(),
-                                                                    ))
-                                                                    .flex_shrink_0()
-                                                                    .w(px(28.0))
-                                                                    .h(px(26.0))
-                                                                    .rounded(px(6.0))
-                                                                    .bg(rgb(pal.bg_chip))
-                                                                    .hover(|s| s.bg(rgb(0x7A1F26)))
-                                                                    .cursor_pointer()
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .justify_center()
-                                                                    .on_click(move |_, _, cx| {
-                                                                        let _ = remove_entity.update(cx, |this, cx| {
-                                                                            cx.stop_propagation();
-                                                                            this.remove_track_from_current_playlist(
-                                                                                track_id,
-                                                                            );
-                                                                            cx.notify();
-                                                                        });
-                                                                    })
-                                                                    .child(lucide_icon(
-                                                                        "minus",
-                                                                        14.0,
-                                                                        rgb(0xFFB4B4),
-                                                                    )),
+                                                                    ),
+                                                                    "minus",
+                                                                    ui::kit::CONTROL_SM,
+                                                                    ui::kit::IconButtonStyle::Danger,
+                                                                    &pal,
+                                                                )
+                                                                .on_click(move |_, _, cx| {
+                                                                    let _ = remove_entity.update(cx, |this, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.remove_track_from_current_playlist(
+                                                                            track_id,
+                                                                        );
+                                                                        cx.notify();
+                                                                    });
+                                                                }),
                                                             )
                                                         }),
                                                 )
@@ -5613,9 +5356,12 @@ impl Render for NocturneApp {
                                             div()
                                                 .id("track-list-scrollbar")
                                                 .relative()
+                                                // Satır kenarlığına yapışmasın; sürükleme yalnızca Y kullanır.
+                                                .ml(px(6.0))
+                                                .flex_shrink_0()
                                                 .w(px(8.0))
                                                 .h_full()
-                                                .bg(rgba(0xFFFFFF0A))
+                                                .bg(rgba(ui::kit::tint(pal.text_primary, 0.04)))
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(
@@ -5649,16 +5395,14 @@ impl Render for NocturneApp {
                                                 ),
                                         )
                                     }),
-                            ),
+                            )),
                     )
                     // SAĞ PANEL: ALBÜM KAPAĞI, ŞARKI SÖZLERİ VEYA ÇALMA SIRASI
                     .child(
-                        div()
-                            .w(px(285.0))
+                        ui::kit::pane(&pal)
+                            .w(px(ui::NOW_PLAYING_W))
+                            .flex_shrink_0()
                             .p(px(18.0))
-                            .bg(Self::rgba_with_alpha(pal.bg_sidebar, 0xE6))
-                            .border_l_1()
-                            .border_color(rgb(pal.border_subtle))
                             .flex()
                             .flex_col()
                             .when(self.lyrics_drawer_open, |panel| {
@@ -5679,111 +5423,71 @@ impl Render for NocturneApp {
 
                                 panel
                                     .gap(px(10.0))
-                                    .child(
+                                    .child(ui::kit::panel_header(
+                                        text(self.language, "Şarkı Sözleri"),
+                                        None,
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
+                                            .when(has_track, |bar| {
+                                                bar.child(
+                                                    ui::kit::chip(
+                                                        "toggle-lyrics-translation",
+                                                        Some("languages"),
+                                                        text(self.language, "Çevir"),
+                                                        self.lyrics_translation_enabled,
+                                                        &pal,
+                                                    )
+                                                    .mr(px(2.0))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.lyrics_translation_enabled =
+                                                            !this.lyrics_translation_enabled;
+                                                        if this.lyrics_translation_enabled {
+                                                            this.lyrics.clear_translation_error();
+                                                            this.ensure_lyrics_translation();
+                                                        }
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                                .child(
+                                                    ui::kit::icon_button(
+                                                        "refresh-lyrics-btn",
+                                                        "refresh-cw",
+                                                        ui::kit::CONTROL_SM,
+                                                        ui::kit::IconButtonStyle::Standard,
+                                                        &pal,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.lyrics.force_refresh(
+                                                            &this.state.title,
+                                                            &this.state.artist,
+                                                            this.state.duration,
+                                                        );
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                            })
                                             .child(
-                                                div()
-                                                    .text_size(px(13.0))
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(rgb(pal.accent_soft_text))
-                                                    .child(text(self.language, "Şarkı Sözleri")),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .when(has_track, |bar| {
-                                                        bar.child(
-                                                            div()
-                                                                .id("toggle-lyrics-translation")
-                                                                .px(px(6.0))
-                                                                .py(px(3.0))
-                                                                .rounded(px(5.0))
-                                                                .bg(if self.lyrics_translation_enabled {
-                                                                    rgb(pal.bg_row_active)
-                                                                } else {
-                                                                    rgb(pal.bg_chip)
-                                                                })
-                                                                .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                                                .cursor_pointer()
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_center()
-                                                                .text_size(px(10.5))
-                                                                .text_color(if self.lyrics_translation_enabled {
-                                                                    rgb(pal.accent_soft_text)
-                                                                } else {
-                                                                    rgb(pal.text_secondary)
-                                                                })
-                                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                                    this.lyrics_translation_enabled =
-                                                                        !this.lyrics_translation_enabled;
-                                                                    if this.lyrics_translation_enabled {
-                                                                        this.lyrics.clear_translation_error();
-                                                                        this.ensure_lyrics_translation();
-                                                                    }
-                                                                    cx.notify();
-                                                                }))
-                                                                .child(text(self.language, "Çevir")),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .id("refresh-lyrics-btn")
-                                                                .p(px(4.0))
-                                                                .rounded(px(5.0))
-                                                                .bg(rgb(pal.bg_chip))
-                                                                .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                                                .cursor_pointer()
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_center()
-                                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                                    this.lyrics.force_refresh(
-                                                                        &this.state.title,
-                                                                        &this.state.artist,
-                                                                        this.state.duration,
-                                                                    );
-                                                                    cx.notify();
-                                                                }))
-                                                                .child(lucide_icon(
-                                                                    "refresh-cw",
-                                                                    12.0,
-                                                                    rgb(pal.accent_bright),
-                                                                )),
-                                                        )
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .id("close-lyrics-panel")
-                                                            .p(px(4.0))
-                                                            .rounded(px(5.0))
-                                                            .bg(rgb(pal.bg_chip))
-                                                            .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                                            .cursor_pointer()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.search_focused = false;
-                                                                this.lyrics_drawer_open = false;
-                                                                cx.notify();
-                                                            }))
-                                                            .child(lucide_icon(
-                                                                "x",
-                                                                12.5,
-                                                                rgb(pal.text_primary),
-                                                            )),
-                                                    ),
+                                                ui::kit::icon_button(
+                                                    "close-lyrics-panel",
+                                                    "x",
+                                                    ui::kit::CONTROL_SM,
+                                                    ui::kit::IconButtonStyle::Standard,
+                                                    &pal,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.search_focused = false;
+                                                    this.lyrics_drawer_open = false;
+                                                    cx.notify();
+                                                })),
                                             ),
-                                    )
+                                        &pal,
+                                    ))
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
-                                            .text_color(rgb(pal.text_muted))
+                                            .w_full()
+                                            .flex_shrink_0()
+                                            .truncate()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(pal.text_secondary))
                                             .child(track_header),
                                     )
                                     .when(
@@ -5812,9 +5516,13 @@ impl Render for NocturneApp {
                                                     .child(
                                                         lyrics_translation
                                                             .error
-                                                            .as_deref()
-                                                            .unwrap_or("Çeviri yüklenemedi, tekrar deneyin.")
-                                                            .to_string(),
+                                                            .clone()
+                                                            .unwrap_or_else(|| {
+                                                                text(
+                                                                    self.language,
+                                                                    "Çeviri yüklenemedi, tekrar deneyin.",
+                                                                )
+                                                            }),
                                                     ),
                                             )
                                         },
@@ -5986,24 +5694,26 @@ impl Render for NocturneApp {
                                                                             ))
                                                                             .flex()
                                                                             .flex_col()
-                                                                            .px(px(8.0))
-                                                                            .py(px(5.0))
-                                                                            .rounded(px(6.0))
+                                                                            .px(px(10.0))
+                                                                            .py(px(6.0))
+                                                                            .rounded(px(ui::kit::RADIUS_SM))
                                                                             .bg(if is_active {
-                                                                                rgb(pal.bg_row_active)
+                                                                                rgb(pal.primary_container)
                                                                             } else {
-                                                                                rgba(0x00000000)
+                                                                                rgba(ui::kit::TRANSPARENT)
                                                                             })
-                                                                            .hover(|s| {
-                                                                                s.bg(rgb(
-                                                                                    pal.bg_row_hover,
-                                                                                ))
+                                                                            .hover(move |s| {
+                                                                                s.bg(rgb(if is_active {
+                                                                                    pal.primary_container
+                                                                                } else {
+                                                                                    pal.surface_container
+                                                                                }))
                                                                             })
                                                                             .cursor_pointer()
                                                                             .text_size(if is_active {
-                                                                                px(13.0)
+                                                                                px(13.5)
                                                                             } else {
-                                                                                px(12.0)
+                                                                                px(12.5)
                                                                             })
                                                                             .font_weight(if is_active {
                                                                                 gpui::FontWeight::BOLD
@@ -6011,7 +5721,7 @@ impl Render for NocturneApp {
                                                                                 gpui::FontWeight::NORMAL
                                                                             })
                                                                             .text_color(if is_active {
-                                                                                rgb(pal.accent_bright)
+                                                                                rgb(pal.on_primary_container)
                                                                             } else {
                                                                                 rgb(pal.text_secondary)
                                                                             })
@@ -6045,7 +5755,7 @@ impl Render for NocturneApp {
                                                                                     .mt(px(2.0))
                                                                                     .text_size(px(10.5))
                                                                                     .text_color(if is_active {
-                                                                                        rgb(pal.accent_soft_text)
+                                                                                        rgb(pal.text_secondary)
                                                                                     } else {
                                                                                         rgb(pal.text_muted)
                                                                                     })
@@ -6116,78 +5826,40 @@ impl Render for NocturneApp {
                             .when(!self.lyrics_drawer_open && self.queue_drawer_open, |panel| {
                                 panel
                                     .gap(px(10.0))
-                                    .child(
+                                    .child(ui::kit::panel_header(
+                                        text(self.language, "Çalma Sırası"),
+                                        Some(self.queue.len()),
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
+                                            .when(!self.queue.is_empty(), |bar| {
+                                                bar.child(
+                                                    ui::kit::quiet_danger_button(
+                                                        "clear-queue-btn",
+                                                        "trash-2",
+                                                        text(self.language, "Temizle"),
+                                                        &pal,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.clear_queue();
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                            })
                                             .child(
-                                                div()
-                                                    .text_size(px(13.0))
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(rgb(pal.accent_soft_text))
-                                                    .child(format!(
-                                                        "{} ({})",
-                                                        text(self.language, "Çalma Sırası"),
-                                                        self.queue.len()
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .when(!self.queue.is_empty(), |bar| {
-                                                        bar.child(
-                                                            div()
-                                                                .id("clear-queue-btn")
-                                                                .px(px(7.0))
-                                                                .py(px(2.5))
-                                                                .rounded(px(5.0))
-                                                                .bg(rgb(pal.bg_chip))
-                                                                .hover(|s| s.bg(rgb(0x7F1D1D)))
-                                                                .cursor_pointer()
-                                                                .flex()
-                                                                .items_center()
-                                                                .gap(px(4.0))
-                                                                .text_size(px(11.0))
-                                                                .text_color(rgb(pal.text_secondary))
-                                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                                    this.clear_queue();
-                                                                    cx.notify();
-                                                                }))
-                                                                .child(lucide_icon(
-                                                                    "trash-2",
-                                                                    11.5,
-                                                                    rgb(pal.text_secondary),
-                                                                ))
-                                                                .child(text(self.language, "Temizle")),
-                                                        )
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .id("close-queue-panel")
-                                                            .p(px(4.0))
-                                                            .rounded(px(5.0))
-                                                            .bg(rgb(pal.bg_chip))
-                                                            .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                                            .cursor_pointer()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.search_focused = false;
-                                                                this.queue_drawer_open = false;
-                                                                cx.notify();
-                                                            }))
-                                                            .child(lucide_icon(
-                                                                "x",
-                                                                12.5,
-                                                                rgb(pal.text_primary),
-                                                            )),
-                                                    ),
+                                                ui::kit::icon_button(
+                                                    "close-queue-panel",
+                                                    "x",
+                                                    ui::kit::CONTROL_SM,
+                                                    ui::kit::IconButtonStyle::Standard,
+                                                    &pal,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.search_focused = false;
+                                                    this.queue_drawer_open = false;
+                                                    cx.notify();
+                                                })),
                                             ),
-                                    )
+                                        &pal,
+                                    ))
                                     .child(
                                         div()
                                             .id("queue-list-scroll")
@@ -6205,7 +5877,7 @@ impl Render for NocturneApp {
                                                     let Some(q_track) =
                                                         this.queue.get(q_idx).cloned()
                                                     else {
-                                                        return div().id(q_idx).h(px(44.0));
+                                                        return div().id(q_idx).h(px(ui::QUEUE_ROW_H));
                                                     };
                                                     this.request_thumbnail(
                                                         &q_track.album.cover_medium,
@@ -6215,8 +5887,25 @@ impl Render for NocturneApp {
                                                         .thumb_cache
                                                         .get(&q_track.album.cover_medium)
                                                         .cloned();
+                                                    let has_q_thumb = q_thumb.is_some();
                                                     let play_entity = queue_entity.clone();
                                                     let remove_entity = queue_entity.clone();
+                                                    // Kenarlıksız satır: çalan öğe ton kabında.
+                                                    let (q_bg, q_hover) = if is_q_cur {
+                                                        (
+                                                            ui::kit::solid(pal.primary_container),
+                                                            ui::kit::legible_state_layer(
+                                                                pal.primary_container,
+                                                                pal.on_primary_container,
+                                                                ui::kit::STATE_HOVER,
+                                                            ),
+                                                        )
+                                                    } else {
+                                                        (
+                                                            ui::kit::TRANSPARENT,
+                                                            ui::kit::solid(pal.surface_container),
+                                                        )
+                                                    };
                                                     div()
                                                         .id(ElementId::Name(
                                                             format!(
@@ -6226,19 +5915,15 @@ impl Render for NocturneApp {
                                                             .into(),
                                                         ))
                                                         .w_full()
-                                                        .h(px(44.0))
-                                                        .px(px(8.0))
-                                                        .rounded(px(6.0))
-                                                        .bg(if is_q_cur {
-                                                            rgb(pal.bg_row_active)
-                                                        } else {
-                                                            rgb(pal.bg_row)
-                                                        })
-                                                        .hover(|s| s.bg(rgb(pal.bg_row_hover)))
+                                                        .h(px(ui::QUEUE_ROW_H))
+                                                        .pl(px(6.0))
+                                                        .pr(px(2.0))
+                                                        .rounded(px(ui::kit::RADIUS_SM))
+                                                        .bg(rgba(q_bg))
+                                                        .hover(move |s| s.bg(rgba(q_hover)))
                                                         .cursor_pointer()
                                                         .flex()
                                                         .items_center()
-                                                        .justify_between()
                                                         .gap(px(8.0))
                                                         .on_click(move |_, _, cx| {
                                                             let _ = play_entity.update(cx, |this, cx| {
@@ -6246,17 +5931,43 @@ impl Render for NocturneApp {
                                                                 cx.notify();
                                                             });
                                                         })
-                                                        .when_some(q_thumb, |row, path| {
-                                                            row.child(
-                                                                div()
-                                                                    .w(px(28.0))
-                                                                    .h(px(28.0))
-                                                                    .flex_shrink_0()
-                                                                    .rounded(px(4.0))
-                                                                    .overflow_hidden()
-                                                                    .child(img(path).size_full()),
-                                                            )
-                                                        })
+                                                        .child(
+                                                            div()
+                                                                .w(px(18.0))
+                                                                .flex_shrink_0()
+                                                                .text_right()
+                                                                .text_size(px(10.5))
+                                                                .font_features(ui::tabular_nums())
+                                                                .text_color(rgb(if is_q_cur {
+                                                                    pal.on_primary_container
+                                                                } else {
+                                                                    pal.text_muted
+                                                                }))
+                                                                .child(format!("{}", q_idx + 1)),
+                                                        )
+                                                        // Küçük resim yokken de aynı yer tutulur; satır kaymaz.
+                                                        .child(
+                                                            div()
+                                                                .w(px(32.0))
+                                                                .h(px(32.0))
+                                                                .flex_shrink_0()
+                                                                .rounded(px(6.0))
+                                                                .bg(rgb(pal.surface_high))
+                                                                .overflow_hidden()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .when_some(q_thumb, |cover, path| {
+                                                                    cover.child(img(path).size_full())
+                                                                })
+                                                                .when(!has_q_thumb, |cover| {
+                                                                    cover.child(lucide_icon(
+                                                                        "music",
+                                                                        13.0,
+                                                                        rgb(pal.text_muted),
+                                                                    ))
+                                                                }),
+                                                        )
                                                         .child(
                                                             div()
                                                                 .flex()
@@ -6266,24 +5977,24 @@ impl Render for NocturneApp {
                                                                 .overflow_hidden()
                                                                 .child(
                                                                     div()
-                                                                        .text_size(px(11.5))
+                                                                        .w_full()
+                                                                        .truncate()
+                                                                        .text_size(px(12.0))
                                                                         .font_weight(
                                                                             gpui::FontWeight::SEMIBOLD,
                                                                         )
                                                                         .text_color(if is_q_cur {
-                                                                            rgb(pal.accent_soft_text)
+                                                                            rgb(pal.on_primary_container)
                                                                         } else {
                                                                             rgb(pal.text_primary)
                                                                         })
-                                                                        .child(format!(
-                                                                            "{}. {}",
-                                                                            q_idx + 1,
-                                                                            q_track.title
-                                                                        )),
+                                                                        .child(q_track.title.clone()),
                                                                 )
                                                                 .child(
                                                                     div()
-                                                                        .text_size(px(10.5))
+                                                                        .w_full()
+                                                                        .truncate()
+                                                                        .text_size(px(11.0))
                                                                         .text_color(rgb(
                                                                             pal.text_secondary,
                                                                         ))
@@ -6293,33 +6004,25 @@ impl Render for NocturneApp {
                                                                 ),
                                                         )
                                                         .child(
-                                                            div()
-                                                                .id(ElementId::Name(
+                                                            ui::kit::quiet_danger_icon_button(
+                                                                ElementId::Name(
                                                                     format!(
                                                                         "q-remove-{q_idx}-{}",
                                                                         q_track.id
                                                                     )
                                                                     .into(),
-                                                                ))
-                                                                .p(px(4.0))
-                                                                .rounded(px(4.0))
-                                                                .hover(|s| s.bg(rgb(0x7F1D1D)))
-                                                                .cursor_pointer()
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_center()
-                                                                .on_click(move |_, _, cx| {
-                                                                    let _ = remove_entity.update(cx, |this, cx| {
-                                                                        cx.stop_propagation();
-                                                                        this.remove_queue_item(q_idx);
-                                                                        cx.notify();
-                                                                    });
-                                                                })
-                                                                .child(lucide_icon(
-                                                                    "x",
-                                                                    12.0,
-                                                                    rgb(pal.text_secondary),
-                                                                )),
+                                                                ),
+                                                                "x",
+                                                                28.0,
+                                                                &pal,
+                                                            )
+                                                            .on_click(move |_, _, cx| {
+                                                                let _ = remove_entity.update(cx, |this, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.remove_queue_item(q_idx);
+                                                                    cx.notify();
+                                                                });
+                                                            }),
                                                         )
                                                                 })
                                                                 .collect::<Vec<_>>()
@@ -6336,14 +6039,15 @@ impl Render for NocturneApp {
                                     .items_center()
                                     .justify_center()
                                     .gap(px(16.0))
+                                    // Kapak: büyük yuvarlak köşe + kapak renginde yumuşak parıltı.
                                     .child(
                                         div()
-                                            .w(px(216.0))
-                                            .h(px(216.0))
-                                            .rounded(px(16.0))
-                                            .bg(rgb(pal.bg_panel))
-                                            .border_2()
-                                            .border_color(Self::rgba_with_alpha(ambient_hex, 0x88))
+                                            .w(px(ui::NOW_PLAYING_COVER))
+                                            .h(px(ui::NOW_PLAYING_COVER))
+                                            .flex_shrink_0()
+                                            .rounded(px(ui::kit::RADIUS_LG + 4.0))
+                                            .bg(rgb(pal.surface_container))
+                                            .shadow(ui::kit::glow_shadow(ambient_hex))
                                             .overflow_hidden()
                                             .flex()
                                             .items_center()
@@ -6360,39 +6064,51 @@ impl Render for NocturneApp {
                                                         .flex()
                                                         .flex_col()
                                                         .items_center()
-                                                        .gap(px(8.0))
+                                                        .gap(px(10.0))
                                                         .child(lucide_icon(
                                                             "disc-3",
-                                                            42.0,
-                                                            rgb(pal.accent),
+                                                            44.0,
+                                                            rgb(pal.accent_bright),
                                                         ))
                                                         .child(
                                                             div()
-                                                                .text_size(px(16.0))
+                                                                .text_size(px(15.0))
                                                                 .font_weight(
                                                                     gpui::FontWeight::BOLD,
                                                                 )
-                                                                .text_color(rgb(pal.accent))
+                                                                .text_color(rgb(pal.accent_bright))
                                                                 .child("NOCTURNE"),
                                                         ),
                                                 )
                                             }),
                                     )
+                                    // Başlık/sanatçı panel genişliğinde ortalanır,
+                                    // taşarsa "…" ile kesilir.
                                     .child(
                                         div()
+                                            .w_full()
+                                            .min_w(px(0.0))
+                                            .mt(px(6.0))
                                             .flex()
                                             .flex_col()
                                             .items_center()
-                                            .gap(px(4.0))
+                                            .gap(px(6.0))
                                             .child(
                                                 div()
-                                                    .text_size(px(16.0))
+                                                    .w_full()
+                                                    .truncate()
+                                                    .text_center()
+                                                    .text_size(px(18.0))
                                                     .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(rgb(pal.text_primary))
                                                     .child(title_text),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(12.5))
+                                                    .w_full()
+                                                    .truncate()
+                                                    .text_center()
+                                                    .text_size(px(13.0))
                                                     .text_color(rgb(pal.text_secondary))
                                                     .child(artist_text),
                                             ),
@@ -6402,12 +6118,13 @@ impl Render for NocturneApp {
             )
             // 3. ALT OYNATMA, KARIŞTIR/TEKRAR, SEEK VE SES BARI
             .child(
+                // Tam genişlik ve PLAYER_BAR_PAD_X iç boşluğu korunur: seek/ses
+                // isabet hesapları (ui::seek_bar_left vb.) bu düzene dayanır.
                 div()
                     .h(px(88.0))
-                    .px(px(24.0))
-                    .bg(rgb(pal.bg_topbar))
-                    .border_t_1()
-                    .border_color(rgb(pal.border_subtle))
+                    .flex_shrink_0()
+                    .px(px(ui::PLAYER_BAR_PAD_X))
+                    .bg(rgb(pal.surface_low))
                     .flex()
                     .flex_col()
                     .justify_center()
@@ -6416,14 +6133,11 @@ impl Render for NocturneApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .w(px(40.0))
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(pal.text_secondary))
-                                    .child(Self::format_time(self.state.current_time)),
-                            )
+                            .gap(px(ui::PLAYER_SEEK_GAP))
+                            .child(ui::player_time_label(
+                                shown_time,
+                                rgb(pal.text_secondary),
+                            ))
                             .child(
                                 div()
                                     .id("seek-bar-track")
@@ -6435,47 +6149,29 @@ impl Render for NocturneApp {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, evt: &MouseDownEvent, _, cx| {
+                                            // Basınca sürükleme başlar (önizleme); arama, kök
+                                            // öğedeki bırakma işleyicisinde commit_seek ile yapılır.
+                                            // Yerinde tıklama = bas + bırak, aynı noktaya arar.
                                             if this.state.duration > 0.0 {
                                                 let click_x: f32 = evt.position.x.into();
-                                                let bar_left = 74.0;
-                                                let ratio = ((click_x - bar_left) / seek_bar_width)
-                                                    .clamp(0.0, 1.0)
-                                                    as f64;
-                                                let target_sec = ratio * this.state.duration;
-                                                this.last_seek_at = Instant::now();
-
-                                                if target_sec >= this.state.duration - 1.0 {
-                                                    this.handle_track_ended();
-                                                } else {
-                                                    this.state.current_time = target_sec;
-                                                    this.engine.seek_to(target_sec);
-                                                }
+                                                this.seek_drag_ratio =
+                                                    Some(ui::seek_ratio_at(click_x, win_width));
                                                 cx.notify();
                                             }
                                         }),
                                     )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .h(px(5.0))
-                                            .rounded(px(2.5))
-                                            .bg(rgb(pal.bg_chip))
-                                            .child(
-                                                div()
-                                                    .h_full()
-                                                    .w(gpui::relative(progress_ratio))
-                                                    .rounded(px(2.5))
-                                                    .bg(rgb(pal.accent_bright)),
-                                            ),
-                                    ),
+                                    // Yuvarlak ray + dolgu + tutamaç. Tutamaç mutlak konumlu;
+                                    // düzeni ve isabet hesabını (yalnızca fare X) etkilemez.
+                                    .child(ui::kit::slider_visual(
+                                        progress_ratio,
+                                        self.state.duration > 0.0,
+                                        &pal,
+                                    )),
                             )
-                            .child(
-                                div()
-                                    .w(px(40.0))
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(pal.text_secondary))
-                                    .child(Self::format_time(self.state.duration)),
-                            ),
+                            .child(ui::player_time_label(
+                                self.state.duration,
+                                rgb(pal.text_secondary),
+                            )),
                     )
                     .child(
                         div()
@@ -6489,153 +6185,80 @@ impl Render for NocturneApp {
                                     .items_center()
                                     .gap(px(8.0))
                                     .child(
-                                        div()
-                                            .id("shuffle-toggle-btn")
-                                            .px(px(9.0))
-                                            .py(px(4.5))
-                                            .rounded(px(6.0))
-                                            .bg(if self.shuffle_enabled {
-                                                rgb(pal.accent)
-                                            } else {
-                                                rgb(pal.bg_chip)
-                                            })
-                                            .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .text_size(px(11.0))
-                                            .text_color(if self.shuffle_enabled {
-                                                rgb(pal.accent_soft_text)
-                                            } else {
-                                                rgb(pal.text_secondary)
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_shuffle();
-                                                cx.notify();
-                                            }))
-                                            .child(lucide_icon(
-                                                "shuffle",
-                                                13.0,
-                                                rgb(if self.shuffle_enabled {
-                                                    pal.accent_soft_text
-                                                } else {
-                                                    pal.text_secondary
-                                                }),
-                                            ))
-                                            .child(text(self.language, "Karıştır")),
+                                        ui::kit::chip(
+                                            "shuffle-toggle-btn",
+                                            Some("shuffle"),
+                                            text(self.language, "Karıştır"),
+                                            self.shuffle_enabled,
+                                            &pal,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_shuffle();
+                                            cx.notify();
+                                        })),
                                     )
                                     .child(
-                                        div()
-                                            .id("repeat-toggle-btn")
-                                            .px(px(9.0))
-                                            .py(px(4.5))
-                                            .rounded(px(6.0))
-                                            .bg(if self.repeat_mode != RepeatMode::Off {
-                                                rgb(pal.accent)
-                                            } else {
-                                                rgb(pal.bg_chip)
-                                            })
-                                            .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .text_size(px(11.0))
-                                            .text_color(if self.repeat_mode != RepeatMode::Off {
-                                                rgb(pal.accent_soft_text)
-                                            } else {
-                                                rgb(pal.text_secondary)
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.repeat_mode = this.repeat_mode.next();
-                                                cx.notify();
-                                            }))
-                                            .child(lucide_icon(
-                                                self.repeat_mode.icon_name(),
-                                                13.0,
-                                                rgb(if self.repeat_mode != RepeatMode::Off {
-                                                    pal.accent_soft_text
-                                                } else {
-                                                    pal.text_secondary
-                                                }),
-                                            ))
-                                            .child(self.repeat_mode.label(self.language)),
+                                        ui::kit::chip(
+                                            "repeat-toggle-btn",
+                                            Some(self.repeat_mode.icon_name()),
+                                            self.repeat_mode.label(self.language),
+                                            self.repeat_mode != RepeatMode::Off,
+                                            &pal,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.repeat_mode = this.repeat_mode.next();
+                                            cx.notify();
+                                        })),
                                     ),
                             )
+                            // Aktarım: 40 px önceki/sonraki, 48 px dolu oynat/duraklat.
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(16.0))
+                                    .gap(px(12.0))
                                     .child(
-                                        div()
-                                            .id("prev-btn")
-                                            .w(px(34.0))
-                                            .h(px(34.0))
-                                            .rounded(px(17.0))
-                                            .bg(rgb(pal.bg_chip))
-                                            .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.play_prev();
-                                                cx.notify();
-                                            }))
-                                            .child(lucide_icon(
-                                                "skip-back",
-                                                16.0,
-                                                rgb(pal.text_primary),
-                                            )),
+                                        ui::kit::icon_button_tinted(
+                                            "prev-btn",
+                                            "skip-back",
+                                            ui::kit::ICON_BUTTON_LG,
+                                            pal.text_primary,
+                                            &pal,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.play_prev();
+                                            cx.notify();
+                                        })),
                                     )
                                     .child(
-                                        div()
-                                            .id("play-pause-btn")
-                                            .w(px(42.0))
-                                            .h(px(42.0))
-                                            .rounded(px(21.0))
-                                            .bg(rgb(pal.accent))
-                                            .hover(|s| s.bg(rgb(pal.accent_bright)))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .on_click(cx.listener(|this, _, _, _| {
-                                                this.engine.send_command("toggle");
-                                            }))
-                                            .child(lucide_icon(
-                                                if self.state.is_playing {
-                                                    "pause-filled"
-                                                } else {
-                                                    "play-filled"
-                                                },
-                                                18.0,
-                                                rgb(pal.text_primary),
-                                            )),
+                                        ui::kit::icon_button(
+                                            "play-pause-btn",
+                                            if self.state.is_playing {
+                                                "pause-filled"
+                                            } else {
+                                                "play-filled"
+                                            },
+                                            ui::kit::PLAY_BUTTON,
+                                            ui::kit::IconButtonStyle::Filled,
+                                            &pal,
+                                        )
+                                        .shadow(ui::kit::elevation(2))
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            this.engine.send_command("toggle");
+                                        })),
                                     )
                                     .child(
-                                        div()
-                                            .id("next-btn")
-                                            .w(px(34.0))
-                                            .h(px(34.0))
-                                            .rounded(px(17.0))
-                                            .bg(rgb(pal.bg_chip))
-                                            .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.play_next();
-                                                cx.notify();
-                                            }))
-                                            .child(lucide_icon(
-                                                "skip-forward",
-                                                16.0,
-                                                rgb(pal.text_primary),
-                                            )),
+                                        ui::kit::icon_button_tinted(
+                                            "next-btn",
+                                            "skip-forward",
+                                            ui::kit::ICON_BUTTON_LG,
+                                            pal.text_primary,
+                                            &pal,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.play_next();
+                                            cx.notify();
+                                        })),
                                     ),
                             )
                             .child(
@@ -6645,39 +6268,20 @@ impl Render for NocturneApp {
                                     .items_center()
                                     .justify_end()
                                     .gap(px(8.0))
+                                    // Sessizken ton kabında; etiket ses yüzdesini gösterir.
                                     .child(
-                                        div()
-                                            .id("mute-toggle-btn")
-                                            .p(px(4.0))
-                                            .rounded(px(5.0))
-                                            .hover(|s| s.bg(rgb(pal.bg_chip_hover)))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_mute();
-                                                cx.notify();
-                                            }))
-                                            .child(lucide_icon(
-                                                self.volume_icon_name(),
-                                                15.0,
-                                                rgb(if self.muted {
-                                                    pal.accent_bright
-                                                } else {
-                                                    pal.text_secondary
-                                                }),
-                                            ))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(if self.muted {
-                                                        rgb(pal.accent_bright)
-                                                    } else {
-                                                        rgb(pal.text_secondary)
-                                                    })
-                                                    .child(self.volume_label()),
-                                            ),
+                                        ui::kit::toggle_button(
+                                            "mute-toggle-btn",
+                                            self.volume_icon_name(),
+                                            Some(self.volume_label().into()),
+                                            self.muted,
+                                            &pal,
+                                        )
+                                        .font_features(ui::tabular_nums())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_mute();
+                                            cx.notify();
+                                        })),
                                     )
                                     .child(
                                         div()
@@ -6701,27 +6305,18 @@ impl Render for NocturneApp {
                                                     },
                                                 ),
                                             )
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .h(px(5.0))
-                                                    .rounded(px(2.5))
-                                                    .bg(rgb(pal.bg_chip))
-                                                    .child(
-                                                        div()
-                                                            .h_full()
-                                                            .w(gpui::relative(effective_volume))
-                                                            .rounded(px(2.5))
-                                                            .bg(rgb(pal.accent_bright)),
-                                                    ),
-                                            ),
+                                            .child(ui::kit::slider_visual(
+                                                effective_volume,
+                                                true,
+                                                &pal,
+                                            )),
                                     ),
                             ),
                     ),
             )
             // 4. AYRI MODÜLDEN GELEN AYARLAR PENCERESİ
             .when(self.settings_modal_open, |root| {
-                root.child(self.render_settings_modal(pal, cx))
+                root.child(self.render_settings_modal(pal, win_height, cx))
             })
             .when(self.new_playlist_open, |root| {
                 root.child(self.render_new_playlist_modal(pal, cx))

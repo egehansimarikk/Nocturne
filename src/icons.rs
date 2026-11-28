@@ -22,6 +22,8 @@ impl AssetSource for NocturneAssets {
         Ok(embed_lucide!(
             path,
             [
+                "check.svg",
+                "chevron-down.svg",
                 "chevron-left.svg",
                 "chevron-right.svg",
                 "circle-user-round.svg",

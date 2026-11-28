@@ -2650,7 +2650,779 @@ pub fn text(language: LanguageSetting, key: &str) -> String {
             "トルコ語ヒップホップ",
             "土耳其嘻哈",
         ],
+        "10-BANT PARAMETRİK EQ" => [
+            "10-BANT PARAMETRİK EQ",
+            "10-BAND PARAMETRIC EQ",
+            "10-BAND-PARAMETRISCHER EQ",
+            "ÉGALISEUR PARAMÉTRIQUE 10 BANDES",
+            "ECUALIZADOR PARAMÉTRICO DE 10 BANDAS",
+            "10-ПОЛОСНЫЙ ПАРАМЕТРИЧЕСКИЙ ЭКВАЛАЙЗЕР",
+            "10 ZOLAQLI PARAMETRİK EQ",
+            "معادل بارامتري من 10 نطاقات",
+            "10バンド パラメトリックEQ",
+            "10 段参数均衡器",
+        ],
+        "Açık" => [
+            "Açık",
+            "On",
+            "Ein",
+            "Activé",
+            "Activado",
+            "Вкл.",
+            "Açıq",
+            "مُفعّل",
+            "オン",
+            "开启",
+        ],
+        "BAĞLANTILAR VE GÜNCELLEMELER" => [
+            "BAĞLANTILAR VE GÜNCELLEMELER",
+            "CONNECTIONS AND UPDATES",
+            "VERBINDUNGEN UND UPDATES",
+            "CONNEXIONS ET MISES À JOUR",
+            "CONEXIONES Y ACTUALIZACIONES",
+            "ПОДКЛЮЧЕНИЯ И ОБНОВЛЕНИЯ",
+            "BAĞLANTILAR VƏ YENİLƏMƏLƏR",
+            "الاتصالات والتحديثات",
+            "接続とアップデート",
+            "连接与更新",
+        ],
+        "Bas yükseltmede kırpılmayı önlemek için -12 dB ile +6 dB arası ayarlanır" => [
+            "Bas yükseltmede kırpılmayı önlemek için -12 dB ile +6 dB arası ayarlanır",
+            "Adjust between -12 dB and +6 dB to prevent clipping when boosting bass",
+            "Zwischen -12 dB und +6 dB einstellen, um Übersteuerung bei Bassanhebung zu vermeiden",
+            "Réglable de -12 dB à +6 dB pour éviter l'écrêtage lors du renforcement des basses",
+            "Ajusta entre -12 dB y +6 dB para evitar la saturación al realzar los graves",
+            "Настраивается от -12 дБ до +6 дБ, чтобы избежать клиппинга при усилении басов",
+            "Bası gücləndirərkən kəsilmənin qarşısını almaq üçün -12 dB ilə +6 dB arasında tənzimlənir",
+            "يُضبط بين -12 و+6 ديسيبل لتجنّب التشوّه عند تعزيز الجهير",
+            "低音ブースト時のクリッピングを防ぐため -12 dB〜+6 dB で調整します",
+            "在 -12 dB 至 +6 dB 之间调节，以防增强低音时削波",
+        ],
+        "Bağlan" => [
+            "Bağlan",
+            "Connect",
+            "Verbinden",
+            "Connecter",
+            "Conectar",
+            "Подключить",
+            "Qoşul",
+            "اتصال",
+            "接続",
+            "连接",
+        ],
+        "Bağlı — Çalan şarkı Discord profilinde canlı görünüyor" => [
+            "Bağlı — Çalan şarkı Discord profilinde canlı görünüyor",
+            "Connected — The playing song is shown live on your Discord profile",
+            "Verbunden — Der laufende Titel wird live in deinem Discord-Profil angezeigt",
+            "Connecté — Le titre en cours s'affiche en direct sur votre profil Discord",
+            "Conectado — La canción en reproducción se muestra en directo en tu perfil de Discord",
+            "Подключено — текущий трек отображается в профиле Discord",
+            "Qoşulub — Oxunan mahnı Discord profilində canlı görünür",
+            "متصل — تظهر الأغنية الحالية مباشرةً في ملفك على Discord",
+            "接続済み — 再生中の曲が Discord プロフィールにリアルタイム表示されます",
+            "已连接 — 正在播放的歌曲会实时显示在你的 Discord 个人资料中",
+        ],
+        "Bit Derinliği (Bit Depth)" => [
+            "Bit Derinliği (Bit Depth)",
+            "Bit Depth",
+            "Bittiefe",
+            "Profondeur de bits",
+            "Profundidad de bits",
+            "Разрядность (Bit Depth)",
+            "Bit Dərinliyi (Bit Depth)",
+            "عمق البت (Bit Depth)",
+            "ビット深度",
+            "位深度",
+        ],
+        "DEEZER AKIŞ KALİTESİ" => [
+            "DEEZER AKIŞ KALİTESİ",
+            "DEEZER STREAM QUALITY",
+            "DEEZER-STREAMQUALITÄT",
+            "QUALITÉ DE STREAMING DEEZER",
+            "CALIDAD DE STREAMING DE DEEZER",
+            "КАЧЕСТВО ПОТОКА DEEZER",
+            "DEEZER AXIN KEYFİYYƏTİ",
+            "جودة بث Deezer",
+            "DEEZER ストリーム品質",
+            "DEEZER 串流音质",
+        ],
+        "Denetle" => [
+            "Denetle",
+            "Check",
+            "Prüfen",
+            "Vérifier",
+            "Comprobar",
+            "Проверить",
+            "Yoxla",
+            "تحقّق",
+            "確認",
+            "检查",
+        ],
+        "En güncel Nocturne sürümünü kullanıyorsun." => [
+            "En güncel Nocturne sürümünü kullanıyorsun.",
+            "You're using the latest version of Nocturne.",
+            "Du verwendest die neueste Version von Nocturne.",
+            "Vous utilisez la dernière version de Nocturne.",
+            "Estás usando la última versión de Nocturne.",
+            "У вас последняя версия Nocturne.",
+            "Nocturne-un ən son versiyasından istifadə edirsən.",
+            "أنت تستخدم أحدث إصدار من Nocturne.",
+            "最新版の Nocturne を使用しています。",
+            "你正在使用最新版本的 Nocturne。",
+        ],
+        "Etkin — Masaüstü Discord istemcisi bekleniyor" => [
+            "Etkin — Masaüstü Discord istemcisi bekleniyor",
+            "Enabled — Waiting for the Discord desktop client",
+            "Aktiv — Warte auf den Discord-Desktop-Client",
+            "Activé — En attente du client Discord de bureau",
+            "Activado — Esperando al cliente de escritorio de Discord",
+            "Включено — ожидание настольного клиента Discord",
+            "Aktiv — Masaüstü Discord tətbiqi gözlənilir",
+            "مُفعّل — بانتظار تطبيق Discord لسطح المكتب",
+            "有効 — Discord デスクトップクライアントを待機中",
+            "已启用 — 正在等待 Discord 桌面客户端",
+        ],
+        "GitHub Releases üzerinden yeni sürüm kontrolü" => [
+            "GitHub Releases üzerinden yeni sürüm kontrolü",
+            "Checks GitHub Releases for new versions",
+            "Sucht über GitHub Releases nach neuen Versionen",
+            "Recherche de nouvelles versions via GitHub Releases",
+            "Busca nuevas versiones en GitHub Releases",
+            "Проверка новых версий через GitHub Releases",
+            "GitHub Releases üzərindən yeni versiya yoxlanışı",
+            "التحقق من الإصدارات الجديدة عبر GitHub Releases",
+            "GitHub Releases で新しいバージョンを確認",
+            "通过 GitHub Releases 检查新版本",
+        ],
+        "GÖRÜNÜM VE RENK TEMASI" => [
+            "GÖRÜNÜM VE RENK TEMASI",
+            "APPEARANCE AND COLOR THEME",
+            "ERSCHEINUNGSBILD UND FARBTHEMA",
+            "APPARENCE ET THÈME DE COULEUR",
+            "APARIENCIA Y TEMA DE COLOR",
+            "ВНЕШНИЙ ВИД И ЦВЕТОВАЯ ТЕМА",
+            "GÖRÜNÜŞ VƏ RƏNG TEMASI",
+            "المظهر وسمة الألوان",
+            "外観とカラーテーマ",
+            "外观与配色主题",
+        ],
+        "Güncellemeler denetleniyor..." => [
+            "Güncellemeler denetleniyor...",
+            "Checking for updates...",
+            "Suche nach Updates...",
+            "Recherche de mises à jour...",
+            "Buscando actualizaciones...",
+            "Проверка обновлений...",
+            "Yeniləmələr yoxlanılır...",
+            "جارٍ التحقق من التحديثات...",
+            "アップデートを確認中...",
+            "正在检查更新...",
+        ],
+        "HRTF zaman gecikmesi, akustik kafa gölgesi ve erken oda yansımaları kapalı." => [
+            "HRTF zaman gecikmesi, akustik kafa gölgesi ve erken oda yansımaları kapalı.",
+            "HRTF time delay, acoustic head shadow and early room reflections are off.",
+            "HRTF-Zeitverzögerung, akustischer Kopfschatten und frühe Raumreflexionen sind aus.",
+            "Délai temporel HRTF, ombre acoustique de la tête et premières réflexions de la pièce désactivés.",
+            "Retardo temporal HRTF, sombra acústica de la cabeza y primeras reflexiones de la sala desactivados.",
+            "Временная задержка HRTF, акустическая тень головы и ранние отражения помещения отключены.",
+            "HRTF zaman gecikməsi, akustik baş kölgəsi və erkən otaq əks-sədaları söndürülüb.",
+            "تأخير HRTF الزمني وظل الرأس الصوتي والانعكاسات المبكرة للغرفة متوقفة.",
+            "HRTF の時間遅延、頭部による音響シャドウ、初期反射はオフです。",
+            "HRTF 时间延迟、头部声影和早期房间反射已关闭。",
+        ],
+        "Kapalı — Discord profilinde şarkı gösterilmez" => [
+            "Kapalı — Discord profilinde şarkı gösterilmez",
+            "Off — No song is shown on your Discord profile",
+            "Aus — Im Discord-Profil wird kein Titel angezeigt",
+            "Désactivé — Aucun titre n'est affiché sur votre profil Discord",
+            "Desactivado — No se muestra ninguna canción en tu perfil de Discord",
+            "Выкл. — трек не отображается в профиле Discord",
+            "Bağlı — Discord profilində mahnı göstərilmir",
+            "متوقف — لا تظهر أي أغنية في ملفك على Discord",
+            "オフ — Discord プロフィールに曲は表示されません",
+            "关闭 — Discord 个人资料中不显示歌曲",
+        ],
+        "Parçalar arasındaki ani ses yüksekliği farklarını dengeler" => [
+            "Parçalar arasındaki ani ses yüksekliği farklarını dengeler",
+            "Evens out sudden loudness jumps between tracks",
+            "Gleicht plötzliche Lautstärkesprünge zwischen Titeln aus",
+            "Atténue les écarts de volume soudains entre les titres",
+            "Compensa los saltos bruscos de volumen entre pistas",
+            "Сглаживает резкие перепады громкости между треками",
+            "Mahnılar arasındakı qəfil səs yüksəkliyi fərqlərini tarazlayır",
+            "يوازن الفروق المفاجئة في مستوى الصوت بين المقاطع",
+            "曲間の急な音量差を均一にします",
+            "平衡曲目之间突然的响度差异",
+        ],
+        "Ses Seviyesini Normalize Et" => [
+            "Ses Seviyesini Normalize Et",
+            "Normalize Volume",
+            "Lautstärke normalisieren",
+            "Normaliser le volume",
+            "Normalizar volumen",
+            "Нормализовать громкость",
+            "Səs Səviyyəsini Normallaşdır",
+            "توحيد مستوى الصوت",
+            "音量を正規化",
+            "音量标准化",
+        ],
+        "Sistem Varsayılan Çıkış Aygıtı" => [
+            "Sistem Varsayılan Çıkış Aygıtı",
+            "System Default Output Device",
+            "Systemstandard-Ausgabegerät",
+            "Périphérique de sortie par défaut du système",
+            "Dispositivo de salida predeterminado del sistema",
+            "Устройство вывода по умолчанию",
+            "Sistemin Defolt Çıxış Cihazı",
+            "جهاز الإخراج الافتراضي للنظام",
+            "システム既定の出力デバイス",
+            "系统默认输出设备",
+        ],
+        "Tarayıcıda onay bekleniyor" => [
+            "Tarayıcıda onay bekleniyor",
+            "Waiting for approval in browser",
+            "Warte auf Bestätigung im Browser",
+            "En attente d'approbation dans le navigateur",
+            "Esperando aprobación en el navegador",
+            "Ожидание подтверждения в браузере",
+            "Brauzerdə təsdiq gözlənilir",
+            "بانتظار الموافقة في المتصفح",
+            "ブラウザでの承認を待っています",
+            "正在等待浏览器中的授权",
+        ],
+        "UYGULAMA DİLİ" => [
+            "UYGULAMA DİLİ",
+            "APP LANGUAGE",
+            "APP-SPRACHE",
+            "LANGUE DE L'APPLICATION",
+            "IDIOMA DE LA APLICACIÓN",
+            "ЯЗЫК ПРИЛОЖЕНИЯ",
+            "TƏTBİQ DİLİ",
+            "لغة التطبيق",
+            "アプリの言語",
+            "应用语言",
+        ],
+        "UZAMSAL SES & HRTF KULAKLIK SAHNESİ" => [
+            "UZAMSAL SES & HRTF KULAKLIK SAHNESİ",
+            "SPATIAL AUDIO & HRTF HEADPHONE STAGE",
+            "RAUMKLANG & HRTF-KOPFHÖRERBÜHNE",
+            "AUDIO SPATIAL & SCÈNE CASQUE HRTF",
+            "AUDIO ESPACIAL Y ESCENARIO HRTF PARA AURICULARES",
+            "ПРОСТРАНСТВЕННЫЙ ЗВУК И HRTF-СЦЕНА ДЛЯ НАУШНИКОВ",
+            "MƏKAN SƏSİ & HRTF QULAQLIQ SƏHNƏSİ",
+            "الصوت المكاني ومسرح سماعات HRTF",
+            "空間オーディオ & HRTF ヘッドホンステージ",
+            "空间音频与 HRTF 耳机声场",
+        ],
+        "Uygulama Güncellemeleri" => [
+            "Uygulama Güncellemeleri",
+            "App Updates",
+            "App-Updates",
+            "Mises à jour de l'application",
+            "Actualizaciones de la aplicación",
+            "Обновления приложения",
+            "Tətbiq Yeniləmələri",
+            "تحديثات التطبيق",
+            "アプリのアップデート",
+            "应用更新",
+        ],
+        "Yeni preset adı..." => [
+            "Yeni preset adı...",
+            "New preset name...",
+            "Neuer Preset-Name...",
+            "Nom du nouveau préréglage...",
+            "Nombre del nuevo preajuste...",
+            "Название нового пресета...",
+            "Yeni preset adı...",
+            "اسم الإعداد المسبق الجديد...",
+            "新しいプリセット名...",
+            "新预设名称...",
+        ],
+        "ÇIKIŞ SES AYGITI" => [
+            "ÇIKIŞ SES AYGITI",
+            "AUDIO OUTPUT DEVICE",
+            "AUDIO-AUSGABEGERÄT",
+            "PÉRIPHÉRIQUE DE SORTIE AUDIO",
+            "DISPOSITIVO DE SALIDA DE AUDIO",
+            "УСТРОЙСТВО ВЫВОДА ЗВУКА",
+            "SƏS ÇIXIŞ CİHAZI",
+            "جهاز إخراج الصوت",
+            "音声出力デバイス",
+            "音频输出设备",
+        ],
+        "Çıkış" => [
+            "Çıkış",
+            "Log out",
+            "Abmelden",
+            "Se déconnecter",
+            "Cerrar sesión",
+            "Выйти",
+            "Çıxış",
+            "تسجيل الخروج",
+            "ログアウト",
+            "退出登录",
+        ],
+        "Ön Kazanç (Preamp)" => [
+            "Ön Kazanç (Preamp)",
+            "Preamp",
+            "Vorverstärkung (Preamp)",
+            "Préampli",
+            "Preamplificador",
+            "Предусиление (Preamp)",
+            "Ön Gücləndirmə (Preamp)",
+            "التضخيم المسبق (Preamp)",
+            "プリアンプ",
+            "前级增益 (Preamp)",
+        ],
+        "Örnekleme Hızı (Sample Rate)" => [
+            "Örnekleme Hızı (Sample Rate)",
+            "Sample Rate",
+            "Abtastrate",
+            "Fréquence d'échantillonnage",
+            "Frecuencia de muestreo",
+            "Частота дискретизации",
+            "Nümunə Tezliyi (Sample Rate)",
+            "معدل أخذ العينات",
+            "サンプルレート",
+            "采样率",
+        ],
+        "LİNUX PIPEWIRE / ALSA ÇIKIŞ MODU" => [
+            "LİNUX PIPEWIRE / ALSA ÇIKIŞ MODU",
+            "LINUX PIPEWIRE / ALSA OUTPUT MODE",
+            "LINUX-PIPEWIRE-/ALSA-AUSGABEMODUS",
+            "MODE DE SORTIE LINUX PIPEWIRE / ALSA",
+            "MODO DE SALIDA LINUX PIPEWIRE / ALSA",
+            "РЕЖИМ ВЫВОДА LINUX PIPEWIRE / ALSA",
+            "LINUX PIPEWIRE / ALSA ÇIXIŞ REJİMİ",
+            "وضع إخراج Linux PipeWire / ALSA",
+            "LINUX PIPEWIRE / ALSA 出力モード",
+            "LINUX PIPEWIRE / ALSA 输出模式",
+        ],
+        "PipeWire / PulseAudio Shared (Önerilen)" => [
+            "PipeWire / PulseAudio Shared (Önerilen)",
+            "PipeWire / PulseAudio Shared (Recommended)",
+            "PipeWire / PulseAudio Shared (Empfohlen)",
+            "PipeWire / PulseAudio Shared (Recommandé)",
+            "PipeWire / PulseAudio Shared (Recomendado)",
+            "PipeWire / PulseAudio Shared (Рекомендуется)",
+            "PipeWire / PulseAudio Shared (Tövsiyə olunur)",
+            "PipeWire / PulseAudio Shared (مُوصى به)",
+            "PipeWire / PulseAudio Shared（推奨）",
+            "PipeWire / PulseAudio Shared（推荐）",
+        ],
+        "Doğrudan Symphonia FLAC/MP3 çözümü + Native 10-bant Biquad EQ + Spatial DSP" => [
+            "Doğrudan Symphonia FLAC/MP3 çözümü + Native 10-bant Biquad EQ + Spatial DSP",
+            "Direct Symphonia FLAC/MP3 decoding + native 10-band biquad EQ + spatial DSP",
+            "Direkte Symphonia-FLAC/MP3-Dekodierung + nativer 10-Band-Biquad-EQ + Raumklang-DSP",
+            "Décodage FLAC/MP3 direct via Symphonia + égaliseur biquad natif 10 bandes + DSP spatial",
+            "Decodificación FLAC/MP3 directa con Symphonia + EQ biquad nativo de 10 bandas + DSP espacial",
+            "Прямое декодирование FLAC/MP3 через Symphonia + встроенный 10-полосный biquad-эквалайзер + пространственный DSP",
+            "Birbaşa Symphonia FLAC/MP3 deşifrəsi + yerli 10 zolaqlı Biquad EQ + məkan DSP",
+            "فك ترميز FLAC/MP3 مباشر عبر Symphonia + معادل Biquad أصلي من 10 نطاقات + معالجة صوت مكانية",
+            "Symphonia による FLAC/MP3 直接デコード + ネイティブ10バンド Biquad EQ + 空間 DSP",
+            "Symphonia 直接解码 FLAC/MP3 + 原生 10 段 Biquad 均衡器 + 空间 DSP",
+        ],
+        "ALSA / PipeWire Direct" => [
+            "ALSA / PipeWire Direct",
+            "ALSA / PipeWire Direct",
+            "ALSA / PipeWire Direkt",
+            "ALSA / PipeWire direct",
+            "ALSA / PipeWire directo",
+            "ALSA / PipeWire напрямую",
+            "ALSA / PipeWire Birbaşa",
+            "ALSA / PipeWire مباشر",
+            "ALSA / PipeWire ダイレクト",
+            "ALSA / PipeWire 直连",
+        ],
+        "Düşük gecikmeli doğrudan donanım tamponu ve yerel DSP zinciri" => [
+            "Düşük gecikmeli doğrudan donanım tamponu ve yerel DSP zinciri",
+            "Low-latency direct hardware buffer and local DSP chain",
+            "Direkter Hardwarepuffer mit geringer Latenz und lokale DSP-Kette",
+            "Tampon matériel direct à faible latence et chaîne DSP locale",
+            "Búfer de hardware directo de baja latencia y cadena DSP local",
+            "Прямой аппаратный буфер с низкой задержкой и локальная цепочка DSP",
+            "Aşağı gecikməli birbaşa avadanlıq buferi və yerli DSP zənciri",
+            "مخزن مؤقت مباشر للعتاد بزمن انتقال منخفض وسلسلة DSP محلية",
+            "低レイテンシーの直接ハードウェアバッファとローカル DSP チェーン",
+            "低延迟直接硬件缓冲与本地 DSP 链",
+        ],
+        "WINDOWS WASAPI ÇIKIŞ MODU" => [
+            "WINDOWS WASAPI ÇIKIŞ MODU",
+            "WINDOWS WASAPI OUTPUT MODE",
+            "WINDOWS-WASAPI-AUSGABEMODUS",
+            "MODE DE SORTIE WINDOWS WASAPI",
+            "MODO DE SALIDA WINDOWS WASAPI",
+            "РЕЖИМ ВЫВОДА WINDOWS WASAPI",
+            "WINDOWS WASAPI ÇIXIŞ REJİMİ",
+            "وضع إخراج Windows WASAPI",
+            "WINDOWS WASAPI 出力モード",
+            "WINDOWS WASAPI 输出模式",
+        ],
+        "WASAPI Shared (Önerilen)" => [
+            "WASAPI Shared (Önerilen)",
+            "WASAPI Shared (Recommended)",
+            "WASAPI Shared (Empfohlen)",
+            "WASAPI Shared (Recommandé)",
+            "WASAPI Shared (Recomendado)",
+            "WASAPI Shared (Рекомендуется)",
+            "WASAPI Shared (Tövsiyə olunur)",
+            "WASAPI Shared (مُوصى به)",
+            "WASAPI Shared（推奨）",
+            "WASAPI Shared（推荐）",
+        ],
+        "WebView2 direkt donanım mikserine bağlanır; 10-bant EQ Web Audio üzerinde kusursuz çalışır" => {
+            [
+                "WebView2 direkt donanım mikserine bağlanır; 10-bant EQ Web Audio üzerinde kusursuz çalışır",
+                "WebView2 connects directly to the hardware mixer; the 10-band EQ runs flawlessly on Web Audio",
+                "WebView2 verbindet sich direkt mit dem Hardware-Mixer; der 10-Band-EQ läuft einwandfrei über Web Audio",
+                "WebView2 se connecte directement au mélangeur matériel ; l'égaliseur 10 bandes fonctionne parfaitement via Web Audio",
+                "WebView2 se conecta directamente al mezclador de hardware; el EQ de 10 bandas funciona sin fallos en Web Audio",
+                "WebView2 подключается напрямую к аппаратному микшеру; 10-полосный эквалайзер безупречно работает через Web Audio",
+                "WebView2 birbaşa avadanlıq mikserinə qoşulur; 10 zolaqlı EQ Web Audio üzərində qüsursuz işləyir",
+                "يتصل WebView2 مباشرةً بمازج العتاد؛ ويعمل المعادل ذو 10 نطاقات بسلاسة عبر Web Audio",
+                "WebView2 がハードウェアミキサーに直接接続し、10バンド EQ は Web Audio 上で問題なく動作します",
+                "WebView2 直接连接硬件混音器；10 段均衡器可在 Web Audio 上完美运行",
+            ]
+        }
+        "WASAPI Exclusive (Deneysel)" => [
+            "WASAPI Exclusive (Deneysel)",
+            "WASAPI Exclusive (Experimental)",
+            "WASAPI Exclusive (Experimentell)",
+            "WASAPI Exclusive (Expérimental)",
+            "WASAPI Exclusive (Experimental)",
+            "WASAPI Exclusive (Экспериментально)",
+            "WASAPI Exclusive (Eksperimental)",
+            "WASAPI Exclusive (تجريبي)",
+            "WASAPI Exclusive（実験的）",
+            "WASAPI Exclusive（实验性）",
+        ],
+        "Donanım kilidi; WebView2 Loopback gecikmesi nedeniyle ses kesilebilir" => [
+            "Donanım kilidi; WebView2 Loopback gecikmesi nedeniyle ses kesilebilir",
+            "Locks the hardware; audio may drop out due to WebView2 loopback latency",
+            "Sperrt die Hardware; durch WebView2-Loopback-Latenz kann der Ton aussetzen",
+            "Verrouille le matériel ; le son peut se couper à cause de la latence du loopback WebView2",
+            "Bloquea el hardware; el audio puede cortarse por la latencia del loopback de WebView2",
+            "Блокирует оборудование; звук может прерываться из-за задержки loopback WebView2",
+            "Avadanlığı kilidləyir; WebView2 Loopback gecikməsi səbəbindən səs kəsilə bilər",
+            "يقفل العتاد؛ قد ينقطع الصوت بسبب زمن انتقال WebView2 Loopback",
+            "ハードウェアを占有します。WebView2 ループバックの遅延で音が途切れることがあります",
+            "独占硬件；WebView2 回环延迟可能导致声音中断",
+        ],
+        "SES ÇIKIŞ MODU" => [
+            "SES ÇIKIŞ MODU",
+            "AUDIO OUTPUT MODE",
+            "AUDIO-AUSGABEMODUS",
+            "MODE DE SORTIE AUDIO",
+            "MODO DE SALIDA DE AUDIO",
+            "РЕЖИМ ВЫВОДА ЗВУКА",
+            "SƏS ÇIXIŞ REJİMİ",
+            "وضع إخراج الصوت",
+            "音声出力モード",
+            "音频输出模式",
+        ],
+        "Shared (Önerilen)" => [
+            "Shared (Önerilen)",
+            "Shared (Recommended)",
+            "Geteilt (Empfohlen)",
+            "Partagé (Recommandé)",
+            "Compartido (Recomendado)",
+            "Общий (Рекомендуется)",
+            "Paylaşılan (Tövsiyə olunur)",
+            "مشترك (مُوصى به)",
+            "共有（推奨）",
+            "共享（推荐）",
+        ],
+        "Standart sistem mikseri üzerinden ses çıkışı" => [
+            "Standart sistem mikseri üzerinden ses çıkışı",
+            "Audio output through the standard system mixer",
+            "Audioausgabe über den Standard-Systemmixer",
+            "Sortie audio via le mélangeur système standard",
+            "Salida de audio a través del mezclador del sistema",
+            "Вывод звука через стандартный системный микшер",
+            "Standart sistem mikseri vasitəsilə səs çıxışı",
+            "إخراج الصوت عبر مازج النظام القياسي",
+            "標準システムミキサー経由で音声を出力",
+            "通过标准系统混音器输出音频",
+        ],
+        "Exclusive" => [
+            "Exclusive",
+            "Exclusive",
+            "Exklusiv",
+            "Exclusif",
+            "Exclusivo",
+            "Эксклюзивный",
+            "Eksklüziv",
+            "حصري",
+            "排他",
+            "独占",
+        ],
+        "Doğrudan donanım çıkışı" => [
+            "Doğrudan donanım çıkışı",
+            "Direct hardware output",
+            "Direkte Hardwareausgabe",
+            "Sortie matérielle directe",
+            "Salida directa al hardware",
+            "Прямой аппаратный вывод",
+            "Birbaşa avadanlıq çıxışı",
+            "إخراج مباشر إلى العتاد",
+            "ハードウェアへの直接出力",
+            "直接硬件输出",
+        ],
+        "Shared" => [
+            "Shared",
+            "Shared",
+            "Geteilt",
+            "Partagé",
+            "Compartido",
+            "Общий",
+            "Paylaşılan",
+            "مشترك",
+            "共有",
+            "共享",
+        ],
+        "Otomatik (Maks)" => [
+            "Otomatik (Maks)",
+            "Auto (Max)",
+            "Automatisch (Max.)",
+            "Auto (max)",
+            "Automático (máx.)",
+            "Авто (макс.)",
+            "Avtomatik (Maks)",
+            "تلقائي (الأقصى)",
+            "自動（最大）",
+            "自动（最高）",
+        ],
+        "Otomatik (24/32-bit)" => [
+            "Otomatik (24/32-bit)",
+            "Auto (24/32-bit)",
+            "Automatisch (24/32-Bit)",
+            "Auto (24/32 bits)",
+            "Automático (24/32 bits)",
+            "Авто (24/32 бит)",
+            "Avtomatik (24/32-bit)",
+            "تلقائي (24/32 بت)",
+            "自動（24/32ビット）",
+            "自动（24/32 位）",
+        ],
+        "Off" => [
+            "Kapalı",
+            "Off",
+            "Aus",
+            "Désactivé",
+            "Desactivado",
+            "Выкл.",
+            "Bağlı",
+            "متوقف",
+            "オフ",
+            "关闭",
+        ],
+        "Bağlı değil" => [
+            "Bağlı değil",
+            "Not connected",
+            "Nicht verbunden",
+            "Non connecté",
+            "No conectado",
+            "Не подключено",
+            "Qoşulmayıb",
+            "غير متصل",
+            "未接続",
+            "未连接",
+        ],
+        "Bağlı" => [
+            "Bağlı",
+            "Connected",
+            "Verbunden",
+            "Connecté",
+            "Conectado",
+            "Подключено",
+            "Qoşulub",
+            "متصل",
+            "接続済み",
+            "已连接",
+        ],
+        "Bağlı hesap:" => [
+            "Bağlı hesap:",
+            "Connected account:",
+            "Verbundenes Konto:",
+            "Compte connecté :",
+            "Cuenta conectada:",
+            "Подключённый аккаунт:",
+            "Qoşulmuş hesab:",
+            "الحساب المتصل:",
+            "接続中のアカウント:",
+            "已连接账户：",
+        ],
+        "Yeni sürüm mevcut:" => [
+            "Yeni sürüm mevcut:",
+            "New version available:",
+            "Neue Version verfügbar:",
+            "Nouvelle version disponible :",
+            "Nueva versión disponible:",
+            "Доступна новая версия:",
+            "Yeni versiya mövcuddur:",
+            "يتوفر إصدار جديد:",
+            "新しいバージョンがあります:",
+            "有新版本可用：",
+        ],
+        "İndirmek için tıkla" => [
+            "İndirmek için tıkla",
+            "Click to download",
+            "Zum Herunterladen klicken",
+            "Cliquez pour télécharger",
+            "Haz clic para descargar",
+            "Нажмите, чтобы скачать",
+            "Yükləmək üçün kliklə",
+            "انقر للتنزيل",
+            "クリックしてダウンロード",
+            "点击下载",
+        ],
+        "Denetim tamamlanamadı:" => [
+            "Denetim tamamlanamadı:",
+            "Check failed:",
+            "Prüfung fehlgeschlagen:",
+            "Échec de la vérification :",
+            "No se pudo completar la comprobación:",
+            "Проверка не удалась:",
+            "Yoxlama tamamlanmadı:",
+            "تعذّر إكمال التحقق:",
+            "確認できませんでした:",
+            "检查失败：",
+        ],
+        "Çeviri yüklenemedi, tekrar deneyin." => [
+            "Çeviri yüklenemedi, tekrar deneyin.",
+            "Translation failed to load, please try again.",
+            "Übersetzung konnte nicht geladen werden, bitte erneut versuchen.",
+            "Impossible de charger la traduction, veuillez réessayer.",
+            "No se pudo cargar la traducción, inténtalo de nuevo.",
+            "Не удалось загрузить перевод, попробуйте ещё раз.",
+            "Tərcümə yüklənmədi, yenidən cəhd edin.",
+            "تعذّر تحميل الترجمة، حاول مرة أخرى.",
+            "翻訳を読み込めませんでした。もう一度お試しください。",
+            "翻译加载失败，请重试。",
+        ],
         _ => return key.to_string(),
     };
     translated.get(locale).copied().unwrap_or(key).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LanguageSetting, text};
+
+    /// Bilerek çevrilmeyen marka/ürün adları (her dilde aynı yazılır).
+    const UNTRANSLATED_BRANDS: &[&str] = &["Discord Rich Presence"];
+
+    /// Kaynaktaki `text(<dil>, "anahtar")` çağrılarından düz metin anahtarları
+    /// çıkarır (çok satırlı ve sonda virgüllü çağrılar dahil).
+    fn literal_keys(src: &str) -> Vec<String> {
+        let mut keys = Vec::new();
+        let mut rest = src;
+        while let Some(pos) = rest.find("text(") {
+            // `context(`, `lyrics_text(` gibi benzer adları atla.
+            let prev = rest[..pos].chars().next_back();
+            rest = &rest[pos + "text(".len()..];
+            if prev.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            let after = rest.trim_start();
+            let ident_len = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+                .unwrap_or(after.len());
+            if ident_len == 0 {
+                continue;
+            }
+            let after = after[ident_len..].trim_start();
+            let Some(after) = after.strip_prefix(',') else {
+                continue;
+            };
+            let after = after.trim_start();
+            let Some(body) = after.strip_prefix('"') else {
+                continue;
+            };
+            let mut key = String::new();
+            let mut chars = body.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => {
+                        if let Some(n) = chars.next() {
+                            key.push(n);
+                        }
+                    }
+                    '"' => break,
+                    _ => key.push(c),
+                }
+            }
+            keys.push(key);
+        }
+        keys
+    }
+
+    /// Anahtarın bir çeviri girdisi var mı? Bilinmeyen anahtar her dilde aynen döner.
+    fn has_entry(key: &str) -> bool {
+        LanguageSetting::ALL
+            .iter()
+            .filter(|l| !matches!(l, LanguageSetting::System))
+            .any(|&l| text(l, key) != key)
+    }
+
+    #[test]
+    fn every_literal_ui_key_has_translations() {
+        let sources = [
+            ("main.rs", include_str!("main.rs")),
+            ("settings_modal.rs", include_str!("settings_modal.rs")),
+            ("ui.rs", include_str!("ui.rs")),
+        ];
+        let mut missing = Vec::new();
+        let mut checked = 0;
+        for (file, src) in sources {
+            for key in literal_keys(src) {
+                checked += 1;
+                if !UNTRANSLATED_BRANDS.contains(&key.as_str()) && !has_entry(&key) {
+                    missing.push(format!("{file}: {key:?}"));
+                }
+            }
+        }
+        assert!(checked > 100, "parser found only {checked} keys");
+        missing.sort();
+        missing.dedup();
+        assert!(
+            missing.is_empty(),
+            "untranslated UI keys:\n{}",
+            missing.join("\n")
+        );
+    }
+
+    #[test]
+    fn dynamic_keys_resolve() {
+        // Ayarlarda `text(dil, değişken)` ile çevrilen değerler.
+        for key in [
+            "Otomatik (Maks)",
+            "Otomatik (24/32-bit)",
+            "Off",
+            "Shared",
+            "Exclusive",
+            "LİNUX PIPEWIRE / ALSA ÇIKIŞ MODU",
+            "PipeWire / PulseAudio Shared (Önerilen)",
+            "ALSA / PipeWire Direct",
+            "WINDOWS WASAPI ÇIKIŞ MODU",
+            "WASAPI Shared (Önerilen)",
+            "WASAPI Exclusive (Deneysel)",
+            "SES ÇIKIŞ MODU",
+            "Shared (Önerilen)",
+        ] {
+            assert!(has_entry(key), "{key:?}");
+        }
+        assert_eq!(text(LanguageSetting::English, "Açık"), "On");
+        assert_eq!(text(LanguageSetting::Turkish, "Off"), "Kapalı");
+        assert_eq!(
+            text(LanguageSetting::German, "Sistem Varsayılan Çıkış Aygıtı"),
+            "Systemstandard-Ausgabegerät"
+        );
+    }
+
+    #[test]
+    fn literal_key_parser_handles_multiline_calls() {
+        let src = "a.child(text(self.language, \"Bir\"))\n.child(text(\n    lang,\n    \"İki\",\n))\nlyrics_text(x, \"no\")";
+        assert_eq!(literal_keys(src), ["Bir", "İki"]);
+    }
 }
