@@ -56,7 +56,7 @@ impl AudioQuality {
             AudioQuality::Standard => "MP3 • 128 kbps",
             AudioQuality::High => "MP3 • 320 kbps",
             AudioQuality::HiFi => "FLAC • 16-bit / 44.1 kHz",
-            AudioQuality::Master => "FLAC • 24-bit / 192 kHz çıkış",
+            AudioQuality::Master => "FLAC • 24-bit / 192 kHz hedefi",
         }
     }
 }
@@ -119,7 +119,8 @@ pub(crate) struct ResolvedStreamPayload {
     pub duration_sec: f64,
     pub stream_url: String,
     pub format: String,
-    pub cipher: String,
+    /// Web köprüsü FALLBACK parçasını kullandı mı (`None` = bildirilmedi).
+    pub used_fallback: Option<bool>,
 }
 
 /// Web köprüsünden gelen akış çözümleme sonucu.
@@ -146,6 +147,178 @@ impl StreamResolution {
                 .unwrap_or("Deezer akışı başlatılamadı.")
                 .to_string(),
         }
+    }
+}
+
+const MAX_LOGGED_ERRORS: usize = 8;
+/// Betikteki sınırla aynı: döndürülen medya ve alanların tamamı yazılır.
+const MAX_LOGGED_ITEMS: usize = 64;
+
+/// Alan değerleri için bilinen kalite sözcükleri (büyük/küçük harf duyarsız).
+const QUALITY_WORDS: [&str; 10] = [
+    "low", "medium", "high", "standard", "lossless", "lossy", "hifi", "hi_res", "hires", "master",
+];
+
+/// Yalnızca küçük sayılar, mantıksal değerler ve kısa kalite adları yazılır.
+fn safe_log_value(value: Option<&serde_json::Value>) -> String {
+    use serde_json::Value;
+    const MAX_NUMBER: f64 = 100_000_000.0;
+    match value {
+        None | Some(Value::Null) => "null".to_string(),
+        Some(Value::Bool(flag)) => flag.to_string(),
+        Some(Value::Number(number)) if number.as_f64().is_some_and(|n| n.abs() <= MAX_NUMBER) => {
+            number.to_string()
+        }
+        Some(Value::String(text)) => {
+            let numeric = !text.is_empty()
+                && text.len() <= 9
+                && text.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+            if numeric || QUALITY_WORDS.iter().any(|w| text.eq_ignore_ascii_case(w)) {
+                text.clone()
+            } else {
+                safe_log_name(value).to_string()
+            }
+        }
+        _ => "redacted".to_string(),
+    }
+}
+
+/// Betikten gelen alan yolunu (`data[0].media[1].bit_depth`) yeniden denetler.
+fn safe_log_path(path: Option<&str>) -> &str {
+    let segment_ok = |segment: &str| {
+        let (name, indexes) = segment.split_at(segment.find('[').unwrap_or(segment.len()));
+        let name_ok = name == "*"
+            || (name.len() <= 32
+                && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+        name_ok
+            && indexes
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'[' || b == b']')
+    };
+    match path {
+        Some(path) if path.len() <= 160 && path.split('.').all(segment_ok) => path,
+        _ => "redacted",
+    }
+}
+
+/// Sunucudan gelen bir adı günlüğe yazılabilir hâle getirir. Bilinen adlar listesi
+/// kullanılmaz (yeni bir biçim adı görülebilmeli); onun yerine yalnızca kısa,
+/// BÜYÜK_HARF_RAKAM biçimindeki adlar geçer. Adres, belirteç ya da çerez bu kalıba uymaz.
+fn safe_log_name(value: Option<&serde_json::Value>) -> &str {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return "unknown";
+    };
+    match value.as_str() {
+        Some(name)
+            if name.len() <= 24
+                && name.starts_with(|c: char| c.is_ascii_uppercase())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') =>
+        {
+            name
+        }
+        _ => "redacted",
+    }
+}
+
+fn media_label(media: &serde_json::Value) -> String {
+    format!(
+        "{}/{}",
+        safe_log_name(media.get("format")),
+        safe_log_name(media.get("cipher"))
+    )
+}
+
+fn log_list(items: Vec<String>, limit: usize) -> String {
+    if items.is_empty() {
+        return "none".to_string();
+    }
+    let omitted = items.len().saturating_sub(limit);
+    let mut shown = items.into_iter().take(limit).collect::<Vec<_>>().join(",");
+    if omitted > 0 {
+        shown.push_str(&format!(",+{omitted}"));
+    }
+    shown
+}
+
+/// `get_url` tanılama iletisinden günlük satırı üretir. Yalnızca adı geçen alanlar
+/// okunur; iletideki diğer her şey yok sayılır. Başka aşamalar için `None`.
+pub(crate) fn get_url_log_line(payload: &serde_json::Value) -> Option<String> {
+    let array = |key: &str| {
+        payload
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    };
+    let number = |key: &str| payload.get(key).and_then(serde_json::Value::as_u64);
+    let track = number("track_id").unwrap_or(0);
+    let media = |key: &str| {
+        log_list(
+            array(key).iter().map(media_label).collect(),
+            MAX_LOGGED_ITEMS,
+        )
+    };
+
+    match payload.get("stage")?.as_str()? {
+        "get_url_request" => Some(format!(
+            "[Nocturne] get_url isteği: track={track} requested={}",
+            media("formats")
+        )),
+        "get_url_response" => {
+            let status = number("status").unwrap_or(0);
+            if payload.get("parsed").and_then(serde_json::Value::as_bool) == Some(false) {
+                return Some(format!(
+                    "[Nocturne] get_url yanıtı: track={track} http={status} json=invalid"
+                ));
+            }
+            let selected = payload
+                .get("selected")
+                .filter(|selected| selected.is_object())
+                .map_or_else(|| "none".to_string(), media_label);
+            let error_codes = log_list(
+                array("error_codes")
+                    .iter()
+                    .filter_map(serde_json::Value::as_i64)
+                    .map(|code| code.to_string())
+                    .collect(),
+                MAX_LOGGED_ERRORS,
+            );
+            let quality_fields = log_list(
+                array("quality_fields")
+                    .iter()
+                    .map(|field| {
+                        format!(
+                            "{}={}",
+                            safe_log_path(field.get("path").and_then(serde_json::Value::as_str)),
+                            safe_log_value(field.get("value"))
+                        )
+                    })
+                    .collect(),
+                MAX_LOGGED_ITEMS,
+            );
+            // "yes" ise arama sınırlara takıldı; "none" alan yok anlamına gelmez.
+            let truncated = match payload
+                .get("fields_truncated")
+                .and_then(serde_json::Value::as_bool)
+            {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "unknown",
+            };
+            Some(format!(
+                "[Nocturne] get_url yanıtı: track={track} http={status} json=ok \
+                 media_count={} returned={} selected={selected} quality_fields={quality_fields} \
+                 fields_truncated={truncated} error_codes={error_codes}",
+                array("returned").len(),
+                media("returned")
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -264,7 +437,9 @@ impl ResolvedStreamPayload {
                 .unwrap_or(0.0),
             stream_url: text("stream_url", ""),
             format: text("format", "FLAC"),
-            cipher: text("cipher", "BF_CBC_STRIPE"),
+            used_fallback: payload
+                .get("used_fallback")
+                .and_then(serde_json::Value::as_bool),
         }
     }
 }
@@ -522,6 +697,82 @@ fn build_bootstrap_script(
     ];
   }}
 
+  // get_url tanılaması: yanıttan yalnızca biçim/şifre adlarını ve sayısal hata
+  // kodlarını alır. Kaynak adresleri, belirteçler ve serbest metin kopyalanmaz.
+  function describeMedia(media) {{
+    return {{
+      format: media?.format,
+      cipher: typeof media?.cipher === 'object' ? media?.cipher?.type : media?.cipher
+    }};
+  }}
+
+  // Yanıtın herhangi bir yerindeki kalite / bit derinliği / örnekleme hızı alanlarını,
+  // ayrıca beklenen yerin dışındaki biçim ve şifre alanlarını bulur.
+  function collectQualityFields(root) {{
+    const wanted = /quality|bitdepth|bitspersample|bitrate|samplerate|samplingrate|samplingfrequency|samplefrequency|resolution|hires|lossless|^bits$|^khz$|formats?$|cipher(type)?$/;
+    const secret = /url|uri|href|token|cookie|license|licence|auth|session|secret|key|arl/;
+    const structural = ['data', 'media', 'errors', 'sources', 'cipher'];
+    const normalize = name => name.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const safeKey = name => /^[A-Za-z_][A-Za-z0-9_-]{{0,31}}$/.test(name);
+    const fields = [];
+    let visited = 0;
+    let truncated = false;
+
+    function walk(node, path, inside, depth) {{
+      if (node === null || typeof node !== 'object') return;
+      if (depth > 8) {{ truncated = true; return; }}
+      const isArray = Array.isArray(node);
+      for (const [name, value] of Object.entries(node)) {{
+        if (++visited > 2000 || fields.length >= 64) {{ truncated = true; return; }}
+        if (isArray) {{
+          const itemPath = `${{path}}[${{name}}]`;
+          if (inside && (value === null || typeof value !== 'object')) {{
+            fields.push({{ path: itemPath, value }});
+          }} else {{
+            walk(value, itemPath, inside, depth + 1);
+          }}
+          continue;
+        }}
+        const normalized = normalize(name);
+        if (secret.test(normalized)) continue;
+        const matched = safeKey(name) && wanted.test(normalized);
+        // Bilinmeyen nesne adları yazılmaz: adın kendisi bir belirteç olabilir.
+        const shown = matched || structural.includes(name) || (inside && safeKey(name))
+          ? name : '*';
+        const childPath = path ? `${{path}}.${{shown}}` : shown;
+        // data[].media[].format/cipher zaten `returned` listesinde.
+        const listed = /^data\[\d+\]\.media\[\d+\](\.cipher)?$/.test(path)
+          && (name === 'format' || name === 'cipher' || (path.endsWith('.cipher') && name === 'type'));
+        const isObject = value !== null && typeof value === 'object';
+        if ((matched || inside) && !listed && !isObject) {{
+          fields.push({{ path: childPath, value }});
+        }}
+        if (isObject) walk(value, childPath, inside || (matched && !listed), depth + 1);
+      }}
+    }}
+
+    try {{
+      walk(root, '', false, 0);
+    }} catch (_) {{
+      truncated = true;
+    }}
+    return {{ quality_fields: fields, fields_truncated: truncated }};
+  }}
+
+  function summarizeGetUrl(mediaData) {{
+    const entries = Array.isArray(mediaData?.data) ? mediaData.data : [];
+    const list = value => (Array.isArray(value) ? value : []);
+    const errorCodes = [...list(mediaData?.errors), ...entries.flatMap(e => list(e?.errors))]
+      .map(e => Number(/^-?\d{{1,10}}$/.test(String(e?.code)) ? e.code : NaN))
+      .filter(code => Number.isSafeInteger(code));
+    return {{
+      returned: entries.flatMap(e => list(e?.media)).map(describeMedia),
+      error_codes: errorCodes,
+      ...collectQualityFields(mediaData)
+    }};
+  }}
+  // get_url tanılaması sonu
+
   async function resolveAndStreamTrack(trackId) {{
     const id = Number(trackId);
     if (!Number.isSafeInteger(id) || id <= 0) {{
@@ -576,8 +827,8 @@ fn build_bootstrap_script(
       postHost({{
         type: 'playback_diagnostic',
         stage: 'get_url_request',
-        changed: true,
-        formats: formats.map(f => f.format)
+        track_id: id,
+        formats: formats.map(describeMedia)
       }});
 
       const mediaResp = await nativeFetch('https://media.deezer.com/v1/get_url', {{
@@ -595,7 +846,19 @@ fn build_bootstrap_script(
 
       if (window.__nocturneCfg.targetTrackId !== id) return;
 
-      const mediaData = await mediaResp.json();
+      let mediaData;
+      try {{
+        mediaData = await mediaResp.json();
+      }} catch (err) {{
+        postHost({{
+          type: 'playback_diagnostic',
+          stage: 'get_url_response',
+          track_id: id,
+          status: Number(mediaResp.status) || 0,
+          parsed: false
+        }});
+        throw err;
+      }}
       const entries = Array.isArray(mediaData?.data) ? mediaData.data : [];
       const mediaList = entries.flatMap(e => Array.isArray(e?.media) ? e.media : []);
       const chosen = mediaList.find(m => Array.isArray(m?.sources) && m.sources.length > 0) || mediaList[0];
@@ -606,9 +869,11 @@ fn build_bootstrap_script(
       postHost({{
         type: 'playback_diagnostic',
         stage: 'get_url_response',
+        track_id: id,
         status: Number(mediaResp.status) || 0,
-        media_count: mediaList.length,
-        format: actualFormat
+        parsed: true,
+        ...summarizeGetUrl(mediaData),
+        selected: chosen ? describeMedia(chosen) : null
       }});
 
       if (!mediaResp.ok || !streamUrl) {{
@@ -640,6 +905,7 @@ fn build_bootstrap_script(
         type: 'play_stream',
         track_id: id,
         stream_track_id: streamTrackId,
+        used_fallback: song !== rawSong,
         title,
         artist,
         artwork,
@@ -1147,7 +1413,7 @@ impl DeezerEngine {
                     resolved.stream_track_id,
                     resolved.stream_url,
                     resolved.format,
-                    resolved.cipher,
+                    resolved.used_fallback,
                     resolved.duration_sec,
                 ) {
                     let _ = evt_tx.send(EngineEvent::ActionResult {
@@ -1403,6 +1669,239 @@ mod tests {
         assert!(!tracker.accept_stream(9));
     }
 
+    /// Betikteki gerçek özetleyiciyi JavaScriptCore'da çalıştırır.
+    fn run_summarizer(response: &str) -> serde_json::Value {
+        use java_script_core::ValueExt;
+        let script = super::build_bootstrap_script(
+            true,
+            [0.0; 10],
+            0.0,
+            true,
+            0.75,
+            super::AudioQuality::Master,
+            false,
+        );
+        let start = script.find("function describeMedia").unwrap();
+        let end = script.find("// get_url tanılaması sonu").unwrap();
+        let context = Context::new();
+        let output = context
+            .evaluate(&format!(
+                "{}\nJSON.stringify(summarizeGetUrl({response}))",
+                &script[start..end]
+            ))
+            .expect("değer");
+        assert!(context.exception().is_none(), "{:?}", context.exception());
+        serde_json::from_str(&output.to_str()).unwrap()
+    }
+
+    const SECRETS: [&str; 5] = ["https", "cdn.example", "gizli", "arl=", "serbest"];
+
+    #[test]
+    fn get_url_response_logs_names_and_numeric_codes_only() {
+        let mut summary = run_summarizer(
+            r#"{
+              errors: [{ code: 1000, message: 'serbest gizli' }],
+              data: [
+                { media: [{ format: 'FLAC', cipher: { type: 'BF_CBC_STRIPE' },
+                            sources: [{ url: 'https://cdn.example/a?token=gizli' }] },
+                          { format: 'NEW_FORMAT_24', cipher: 'OTHER_CIPHER' }] },
+                { errors: [{ code: '2002', message: 'arl=gizli' },
+                           { code: 'https://cdn.example/gizli' }, {}] }
+              ]
+            }"#,
+        );
+        let raw = summary.to_string();
+        assert!(SECRETS.iter().all(|s| !raw.contains(s)), "{raw}");
+
+        summary["stage"] = "get_url_response".into();
+        summary["track_id"] = 42.into();
+        summary["status"] = 200.into();
+        summary["parsed"] = true.into();
+        summary["selected"] = serde_json::json!({ "format": "FLAC", "cipher": "BF_CBC_STRIPE" });
+        assert_eq!(
+            super::get_url_log_line(&summary).unwrap(),
+            "[Nocturne] get_url yanıtı: track=42 http=200 json=ok media_count=2 \
+             returned=FLAC/BF_CBC_STRIPE,NEW_FORMAT_24/OTHER_CIPHER \
+             selected=FLAC/BF_CBC_STRIPE quality_fields=none fields_truncated=no \
+             error_codes=1000,2002"
+        );
+    }
+
+    #[test]
+    fn get_url_log_redacts_hostile_values_and_ignores_extra_fields() {
+        let line = super::get_url_log_line(&serde_json::json!({
+            "stage": "get_url_response",
+            "track_id": "https://cdn.example/gizli",
+            "status": 403,
+            "returned": [
+                { "format": "https://cdn.example/gizli", "cipher": "arl=gizli" },
+                { "format": "AbCdEfgizli", "cipher": "A".repeat(25) },
+                { "cipher": null },
+            ],
+            "selected": null,
+            "error_codes": ["serbest gizli", 7, -3],
+            "license_token": "gizli",
+            "url": "https://cdn.example/gizli",
+            "cookie": "arl=gizli",
+        }))
+        .unwrap();
+        assert!(SECRETS.iter().all(|s| !line.contains(s)), "{line}");
+        assert!(line.contains(
+            "track=0 http=403 json=ok media_count=3 \
+             returned=redacted/redacted,redacted/redacted,unknown/unknown \
+             selected=none quality_fields=none fields_truncated=unknown error_codes=7,-3"
+        ));
+    }
+
+    #[test]
+    fn get_url_log_covers_request_invalid_json_and_limits() {
+        let request = serde_json::json!({
+            "stage": "get_url_request", "track_id": 5,
+            "formats": [{ "format": "FLAC", "cipher": "BF_CBC_STRIPE" },
+                        { "format": "MP3_320", "cipher": "BF_CBC_STRIPE" }],
+        });
+        assert_eq!(
+            super::get_url_log_line(&request).unwrap(),
+            "[Nocturne] get_url isteği: track=5 \
+             requested=FLAC/BF_CBC_STRIPE,MP3_320/BF_CBC_STRIPE"
+        );
+        let invalid = serde_json::json!({
+            "stage": "get_url_response", "track_id": 5, "status": 502, "parsed": false,
+        });
+        assert!(
+            super::get_url_log_line(&invalid)
+                .unwrap()
+                .ends_with("track=5 http=502 json=invalid")
+        );
+        let many = serde_json::json!({
+            "stage": "get_url_response", "error_codes": (1..=11).collect::<Vec<_>>(),
+        });
+        assert!(
+            super::get_url_log_line(&many)
+                .unwrap()
+                .ends_with("error_codes=1,2,3,4,5,6,7,8,+3")
+        );
+        assert_eq!(
+            super::get_url_log_line(&serde_json::json!({ "stage": "session_check" })),
+            None
+        );
+    }
+
+    fn response_line(response: &str) -> (String, String) {
+        let mut summary = run_summarizer(response);
+        let raw = summary.to_string();
+        summary["stage"] = "get_url_response".into();
+        summary["parsed"] = true.into();
+        (super::get_url_log_line(&summary).unwrap(), raw)
+    }
+
+    #[test]
+    fn quality_fields_are_found_anywhere_in_the_response() {
+        let (line, _) = response_line(
+            r#"{
+              quality: 'lossless',
+              data: [{
+                media_quality: { level: 3, label: 'HI_RES' },
+                media: [
+                  { format: 'FLAC', cipher: { type: 'BF_CBC_STRIPE' }, bit_depth: 24,
+                    sampleRate: '96000', 'sampling-rate': 96.5, is_hi_res: true,
+                    bitrate: null },
+                  { format: 'NEW_24', cipher: { type: 'CENC', kid_format: 'X_1' },
+                    sources: [{ format: 'OTHER', provider: 'ak' }] }
+                ],
+                available_formats: ['FLAC', 'MP3_320'],
+                abc123opaque: { BITS_PER_SAMPLE: 16 },
+                cipher_type: 'BF_CBC_STRIPE', information: 'serbest', platform: 'x'
+              }]
+            }"#,
+        );
+        for expected in [
+            "returned=FLAC/BF_CBC_STRIPE,NEW_24/CENC ",
+            "quality=lossless",
+            "data[0].media_quality.level=3",
+            "data[0].media_quality.label=HI_RES",
+            "data[0].media[0].bit_depth=24",
+            "data[0].media[0].sampleRate=96000",
+            "data[0].media[0].sampling-rate=96.5",
+            "data[0].media[0].is_hi_res=true",
+            "data[0].media[0].bitrate=null",
+            "data[0].media[1].cipher.kid_format=X_1",
+            "data[0].media[1].sources[0].format=OTHER",
+            "data[0].available_formats[0]=FLAC",
+            "data[0].available_formats[1]=MP3_320",
+            "data[0].*.BITS_PER_SAMPLE=16",
+            "data[0].cipher_type=BF_CBC_STRIPE",
+            "fields_truncated=no",
+        ] {
+            assert!(line.contains(expected), "{expected} yok: {line}");
+        }
+        assert!(!line.contains("abc123opaque") && !line.contains("provider"));
+        assert!(!line.contains("information") && !line.contains("platform"));
+        // Beklenen yerdeki biçim/şifre alanları iki kez yazılmaz.
+        assert!(!line.contains("media[0].format=") && !line.contains("cipher.type="));
+    }
+
+    #[test]
+    fn quality_field_search_never_leaks_urls_tokens_or_cookies() {
+        let (line, raw) = response_line(
+            r#"{
+              license_token: 'gizli', session_quality: 'gizli',
+              'https://cdn.example/gizli': { bit_depth: 24 },
+              data: [{
+                quality_url: 'https://cdn.example/gizli',
+                quality: { url: 'https://cdn.example/gizli', token: 'gizli',
+                           cookie: 'arl=gizli', note: 'serbest gizli', id: 987654321012 },
+                media: [{ format: 'https://cdn.example/gizli', resolution: 'arl=gizli',
+                          sources: [{ url: 'https://cdn.example/gizli' }] }]
+              }]
+            }"#,
+        );
+        assert!(SECRETS.iter().all(|s| !line.contains(s)), "{line}");
+        assert!(!line.contains("987654321012"), "{line}");
+        assert!(line.contains("*.bit_depth=24"));
+        assert!(line.contains("data[0].quality.note=redacted"));
+        assert!(line.contains("data[0].media[0].resolution=redacted"));
+        // Gizli sayılan adlar betikten hiç çıkmaz.
+        assert!(!raw.contains("license_token") && !raw.contains("session_quality"));
+        assert!(!raw.contains("quality_url"));
+
+        // Betik atlatılsa bile ana süreç yolu ve değeri yeniden denetler.
+        let hostile = super::get_url_log_line(&serde_json::json!({
+            "stage": "get_url_response",
+            "quality_fields": [
+                { "path": "https://cdn.example/gizli", "value": "serbest gizli" },
+                { "path": "data[0].quality\narl=gizli", "value": { "url": "gizli" } },
+                { "value": 123456789012_u64 },
+            ],
+        }))
+        .unwrap();
+        assert!(SECRETS.iter().all(|s| !hostile.contains(s)), "{hostile}");
+        assert!(
+            hostile
+                .contains("quality_fields=redacted=redacted,redacted=redacted,redacted=redacted ")
+        );
+    }
+
+    #[test]
+    fn every_returned_item_is_logged_and_search_limits_are_flagged() {
+        let (line, _) = response_line(
+            r#"{ data: [{ media: Array.from({ length: 12 }, (_, i) => ({ format: 'F' + i })) }] }"#,
+        );
+        assert!(line.contains("media_count=12") && line.contains("F11/unknown"));
+        assert!(line.contains("fields_truncated=no"));
+
+        let (line, _) =
+            response_line(r#"{ data: Array.from({ length: 70 }, () => ({ bit_depth: 16 })) }"#);
+        assert!(line.contains("data[63].bit_depth=16") && !line.contains("data[64]"));
+        assert!(line.contains("fields_truncated=yes"));
+
+        let (line, _) = response_line(
+            "{ a: { a: { a: { a: { a: { a: { a: { a: { a: { a: \
+             { bit_depth: 24 } } } } } } } } } } }",
+        );
+        assert!(line.contains("quality_fields=none fields_truncated=yes"));
+    }
+
     #[test]
     fn every_script_resolution_error_names_its_track() {
         let script = super::build_bootstrap_script(
@@ -1444,6 +1943,13 @@ mod tests {
             "type": "play_stream", "track_id": 111, "stream_track_id": 222,
         }));
         assert_eq!((payload.track_id, payload.stream_track_id), (111, 222));
+        assert_eq!(payload.used_fallback, None);
+        for flag in [true, false] {
+            let flagged = ResolvedStreamPayload::from_message(&serde_json::json!({
+                "track_id": 111, "used_fallback": flag,
+            }));
+            assert_eq!(flagged.used_fallback, Some(flag));
+        }
 
         let without_stream_id =
             ResolvedStreamPayload::from_message(&serde_json::json!({ "track_id": 111 }));
@@ -1453,6 +1959,7 @@ mod tests {
             build_bootstrap_script(true, [0.0; 10], 0.0, true, 0.75, AudioQuality::HiFi, false);
         assert!(script.contains("track_id: id,"));
         assert!(script.contains("stream_track_id: streamTrackId,"));
+        assert!(script.contains("used_fallback: song !== rawSong,"));
     }
 
     #[test]

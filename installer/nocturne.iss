@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.2.1"
+  #define AppVersion "0.2.2"
 #endif
 
 [Setup]
@@ -7,6 +7,7 @@ AppId={{8E4F3A21-7C9B-4D1E-9A62-3F8B1C5D4E90}
 AppName=Nocturne
 AppVersion={#AppVersion}
 AppVerName=Nocturne {#AppVersion}
+VersionInfoVersion={#AppVersion}
 AppPublisher=egehansimarikk
 AppPublisherURL=https://github.com/egehansimarikk/nocturne
 AppSupportURL=https://github.com/egehansimarikk/nocturne/issues

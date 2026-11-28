@@ -1,3 +1,4 @@
+use crate::output_format::OutputFormat;
 use crate::spatial_audio::{SpatialAudioController, SpatialDspEngine, SpatialMode};
 use biquad::{Biquad, Coefficients, DirectForm2Transposed, Q_BUTTERWORTH_F32, ToHertz, Type};
 use std::collections::VecDeque;
@@ -39,6 +40,8 @@ pub struct AudioDiagnostics {
     pub exclusive_verified: bool,
     pub sample_rate: usize,
     pub bit_depth: usize,
+    /// Ortak biçim etiketi (akış yoksa boş).
+    pub format_label: String,
     pub channels: usize,
     pub eq_active: bool,
     pub status_detail: String,
@@ -47,13 +50,15 @@ pub struct AudioDiagnostics {
 impl Default for AudioDiagnostics {
     fn default() -> Self {
         Self {
-            badge: "48 kHz / 24-bit • WASAPI Shared".to_string(),
+            // Akış açılana kadar biçim bildirilmez (0 = bilinmiyor).
+            badge: "Ses çıkışı hazırlanıyor".to_string(),
             active_device_name: "Varsayılan Çıkış Aygıtı".to_string(),
             active_mode: OutputShareMode::Shared,
             exclusive_verified: false,
-            sample_rate: 48000,
-            bit_depth: 24,
-            channels: 2,
+            sample_rate: 0,
+            bit_depth: 0,
+            format_label: String::new(),
+            channels: 0,
             eq_active: false,
             status_detail: "Ses motoru hazırlanıyor...".to_string(),
         }
@@ -214,7 +219,7 @@ impl AudioEngine {
             .unwrap_or_default()
     }
 
-    fn format_badge(rate: usize, bits: usize, mode: OutputShareMode) -> String {
+    fn format_badge(rate: usize, format: &str, mode: OutputShareMode) -> String {
         let khz = if rate.is_multiple_of(1000) {
             format!("{} kHz", rate / 1000)
         } else {
@@ -224,7 +229,7 @@ impl AudioEngine {
             OutputShareMode::Shared => "WASAPI Shared",
             OutputShareMode::Exclusive => "WASAPI Exclusive",
         };
-        format!("{khz} / {bits}-bit • {mode_str}")
+        format!("{khz} / {format} • {mode_str}")
     }
 }
 
@@ -354,11 +359,12 @@ fn run_audio_worker(shared: EngineShared) {
             diagnostics.exclusive_verified = false;
             diagnostics.active_mode = OutputShareMode::Shared;
             diagnostics.eq_active = false;
-            diagnostics.badge = AudioEngine::format_badge(
-                diagnostics.sample_rate,
-                diagnostics.bit_depth,
-                OutputShareMode::Shared,
-            );
+            // İzlenen akış koptu: eski biçimi geçerliymiş gibi göstermeyi bırak.
+            diagnostics.sample_rate = 0;
+            diagnostics.bit_depth = 0;
+            diagnostics.format_label = String::new();
+            diagnostics.channels = 0;
+            diagnostics.badge = "Ses çıkışı hazırlanıyor".to_string();
             diagnostics.status_detail = if target_mode == OutputShareMode::Exclusive {
                 format!(
                     "Exclusive akış kullanılamıyor ({err}) — Shared moda geçildi, yeniden bağlanılıyor (deneme {failures})"
@@ -383,7 +389,7 @@ fn run_audio_worker(shared: EngineShared) {
 
 fn shared_status_text(
     rate: usize,
-    bits: usize,
+    format: &str,
     channels: usize,
     eq_on: bool,
     eq_verified: bool,
@@ -401,7 +407,7 @@ fn shared_status_text(
     } else {
         format!(" • Spatial: {}", spatial_mode.display_name())
     };
-    format!("AKTİF: WASAPI Shared • {rate} Hz / {bits}-bit • {channels} Kanal • {eq}{spatial}")
+    format!("AKTİF: WASAPI Shared • {rate} Hz / {format} • {channels} Kanal • {eq}{spatial}")
 }
 
 fn run_shared_monitor(shared: &EngineShared) -> anyhow::Result<()> {
@@ -416,13 +422,20 @@ fn run_shared_monitor(shared: &EngineShared) -> anyhow::Result<()> {
     let rate = mix_format.get_samplespersec() as usize;
     let bits = mix_format.get_bitspersample() as usize;
     let channels = mix_format.get_nchannels() as usize;
+    let format_label = OutputFormat {
+        valid_bits: mix_format.get_validbitspersample(),
+        container_bits: mix_format.get_bitspersample(),
+        float: matches!(mix_format.get_subformat(), Ok(SampleType::Float)),
+    }
+    .label();
 
     let eq_on = shared.eq_enabled.load(Ordering::Relaxed);
     let eq_verified = shared.web_eq_applied.load(Ordering::Relaxed);
     let active_spatial = shared.spatial.active_mode();
 
     if let Ok(mut diagnostics) = shared.diagnostics.lock() {
-        diagnostics.badge = AudioEngine::format_badge(rate, bits, OutputShareMode::Shared);
+        diagnostics.badge = AudioEngine::format_badge(rate, &format_label, OutputShareMode::Shared);
+        diagnostics.format_label = format_label.clone();
         diagnostics.active_device_name = device_name;
         diagnostics.active_mode = OutputShareMode::Shared;
         diagnostics.exclusive_verified = false;
@@ -430,8 +443,14 @@ fn run_shared_monitor(shared: &EngineShared) -> anyhow::Result<()> {
         diagnostics.bit_depth = bits;
         diagnostics.channels = channels;
         diagnostics.eq_active = (eq_on && eq_verified) || active_spatial != SpatialMode::Off;
-        diagnostics.status_detail =
-            shared_status_text(rate, bits, channels, eq_on, eq_verified, active_spatial);
+        diagnostics.status_detail = shared_status_text(
+            rate,
+            &format_label,
+            channels,
+            eq_on,
+            eq_verified,
+            active_spatial,
+        );
     }
 
     let mut last_device_check = Instant::now();
@@ -449,8 +468,14 @@ fn run_shared_monitor(shared: &EngineShared) -> anyhow::Result<()> {
         if last_status.elapsed() >= Duration::from_secs(1) {
             last_status = Instant::now();
             if let Ok(mut diagnostics) = shared.diagnostics.lock() {
-                diagnostics.status_detail =
-                    shared_status_text(rate, bits, channels, eq_on, eq_verified, active_spatial);
+                diagnostics.status_detail = shared_status_text(
+                    rate,
+                    &format_label,
+                    channels,
+                    eq_on,
+                    eq_verified,
+                    active_spatial,
+                );
             }
         }
 
@@ -548,8 +573,17 @@ fn run_exclusive_bridge(shared: &EngineShared) -> anyhow::Result<()> {
         .get_audiocaptureclient()
         .map_err(|e| anyhow::anyhow!("CaptureClient alınamadı: {e}"))?;
 
+    let format_label = OutputFormat {
+        valid_bits: bits as u16,
+        container_bits: if bits == 24 { 32 } else { 16 },
+        float: false,
+    }
+    .label();
+
     if let Ok(mut diagnostics) = shared.diagnostics.lock() {
-        diagnostics.badge = AudioEngine::format_badge(rate, bits, OutputShareMode::Exclusive);
+        diagnostics.badge =
+            AudioEngine::format_badge(rate, &format_label, OutputShareMode::Exclusive);
+        diagnostics.format_label = format_label.clone();
         diagnostics.active_device_name = device_name;
         diagnostics.active_mode = OutputShareMode::Exclusive;
         diagnostics.exclusive_verified = true;
@@ -559,9 +593,9 @@ fn run_exclusive_bridge(shared: &EngineShared) -> anyhow::Result<()> {
         diagnostics.eq_active = shared.eq_enabled.load(Ordering::Relaxed)
             || shared.spatial.active_mode() != SpatialMode::Off;
         diagnostics.status_detail = format!(
-            "DOĞRULANDI: Donanım kilidi aktif ({} Hz / {}-bit PCM, min periyot {}µs)",
+            "DOĞRULANDI: Donanım kilidi aktif ({} Hz / {} PCM, min periyot {}µs)",
             rate,
-            bits,
+            format_label,
             min_time / 10
         );
     }
@@ -732,7 +766,7 @@ fn run_exclusive_bridge(shared: &EngineShared) -> anyhow::Result<()> {
                     format!(" • Spatial: {}", active_spatial.display_name())
                 };
                 diagnostics.status_detail = format!(
-                    "DOĞRULANDI: Donanım kilidi aktif ({rate} Hz / {bits}-bit PCM){spatial_tag} • underrun {underruns} • overrun {overruns} • tampon {} ms",
+                    "DOĞRULANDI: Donanım kilidi aktif ({rate} Hz / {format_label} PCM){spatial_tag} • underrun {underruns} • overrun {overruns} • tampon {} ms",
                     (pcm_ring.len() / channel_count).saturating_mul(1000) / rate.max(1)
                 );
             }

@@ -24,8 +24,10 @@ Tests exist only as inline `#[cfg(test)]` modules (in `main.rs`, `lyrics.rs`, `i
 Linux build deps: GTK 3, WebKitGTK 4.1 dev libraries, plus GStreamer plugins (base/good/bad/ugly/libav) at runtime. Windows needs the MSVC toolchain, the VS Build Tools C++ workload and the WebView2 runtime. `.cargo/config.toml` raises the main-thread stack to 8 MB on MSVC.
 
 Packaging:
-- Windows: `.github/workflows/release.yml` runs on a `v*` tag and builds an Inno Setup installer from `installer/nocturne.iss`.
-- Linux: `installer/linux/` holds `install.sh` (`--system` for `/usr/local`, otherwise `~/.local`), `uninstall.sh` and the `.desktop` file. `dist/nocturne-linux-x86_64/` is a hand-assembled tarball layout made of these plus the release binary.
+- `.github/workflows/release.yml` runs on a `v*` tag (or manual dispatch). `installer/check-version.sh` first requires the tag, `installer/nocturne.iss`, `Cargo.toml` and `Cargo.lock` to agree on the version. The release is published only if both platform builds succeed.
+- Windows: Inno Setup installer from `installer/nocturne.iss`.
+- Linux: `installer/linux/package.sh <version>` builds `.tar.gz`, `.deb` and `.rpm` (built on `ubuntu-24.04`, so glibc 2.39 or newer).
+- `installer/linux/` also holds `install.sh` (`--system` for `/usr/local`, otherwise `~/.local`), `uninstall.sh` and the `.desktop` file. `dist/nocturne-linux-x86_64/` is a hand-assembled tarball layout made of these plus the release binary.
 
 ## Architecture
 

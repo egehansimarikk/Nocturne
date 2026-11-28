@@ -18,6 +18,7 @@ mod i18n;
 mod icons;
 mod integrations;
 mod lyrics;
+mod output_format;
 mod settings_modal;
 mod theme;
 mod ui;
@@ -1376,6 +1377,7 @@ impl NocturneApp {
                             || audio_diag.exclusive_verified != app.audio_diag.exclusive_verified
                             || audio_diag.sample_rate != app.audio_diag.sample_rate
                             || audio_diag.bit_depth != app.audio_diag.bit_depth
+                            || audio_diag.format_label != app.audio_diag.format_label
                             || audio_diag.channels != app.audio_diag.channels
                             || audio_diag.eq_active != app.audio_diag.eq_active
                             || audio_diag.status_detail != app.audio_diag.status_detail;
@@ -3553,10 +3555,8 @@ impl NocturneApp {
         } else {
             text(self.language, "İyi Akşamlar")
         };
-        #[cfg(target_os = "linux")]
+        // İki platformda da sabit bir iddia değil, açık akışın durumu gösterilir.
         let engine_summary = text(self.language, &self.audio_diag.badge);
-        #[cfg(windows)]
-        let engine_summary = text(self.language, "WASAPI • 24-bit / 192 kHz Hi-Fi");
 
         let genre_data = [
             ("Drift Phonk", "Bass-heavy night drive", "Drift Phonk"),
@@ -3699,7 +3699,7 @@ impl NocturneApp {
             .child(quick_access_body(
                 ui::kit::icon_tile(ui::COVER_TILE, tile_bg, "list-music", tile_fg),
                 playlist.title.clone(),
-                Some(playlist.nb_tracks),
+                Some(u32::try_from(playlist.nb_tracks).unwrap_or(u32::MAX)),
             ))
         };
 

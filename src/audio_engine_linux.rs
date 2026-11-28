@@ -12,13 +12,16 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, SampleRate, StreamConfig, SupportedStreamConfig};
 use serde::{Deserialize, Serialize};
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
+use symphonia::core::codecs::{
+    CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_NULL, CodecParameters, DecoderOptions,
+};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
+use crate::output_format::OutputFormat;
 use crate::spatial_audio::{SpatialAudioController, SpatialDspEngine, SpatialMode};
 
 type BlowfishCbcDec = cbc::Decryptor<Blowfish>;
@@ -230,6 +233,8 @@ pub struct AudioDiagnostics {
     pub active_device_name: String,
     pub sample_rate: u32,
     pub bit_depth: u16,
+    /// Ortak biçim etiketi (akış yoksa boş).
+    pub format_label: String,
     pub channels: u16,
     pub badge: String,
     pub status_detail: String,
@@ -246,6 +251,7 @@ impl Default for AudioDiagnostics {
             active_device_name: "Varsayılan Çıkış Aygıtı".to_string(),
             sample_rate: 0,
             bit_depth: 0,
+            format_label: String::new(),
             channels: 0,
             badge: "Ses çıkışı hazırlanıyor".to_string(),
             status_detail: "Ses çıkışı henüz açılmadı".to_string(),
@@ -263,11 +269,92 @@ fn sample_format_bits(format: SampleFormat) -> u16 {
 
 fn sample_format_label(format: SampleFormat) -> String {
     let bits = sample_format_bits(format);
-    if matches!(format, SampleFormat::F32 | SampleFormat::F64) {
-        format!("{bits}-bit float")
-    } else {
-        format!("{bits}-bit")
+    OutputFormat {
+        valid_bits: bits,
+        container_bits: bits,
+        float: matches!(format, SampleFormat::F32 | SampleFormat::F64),
     }
+    .label()
+}
+
+/// Seçilen çıkış biçimi ile açılan akış arasındaki ilişki (ayarlar ekranı notu).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputRequestStatus {
+    /// Açık akış yok ya da istek aynen karşılandı.
+    AsRequested,
+    /// 24-bit istendi; cpal'de 24-bit biçim olmadığından 32-bit akış açıldı.
+    CarriedIn32Bit,
+    /// İstenen hız ya da biçim açılamadı.
+    Unmet,
+}
+
+pub fn output_request_status(
+    rate: LinuxSampleRate,
+    bits: LinuxBitDepth,
+    diag: &AudioDiagnostics,
+) -> OutputRequestStatus {
+    if diag.sample_rate == 0 {
+        return OutputRequestStatus::AsRequested;
+    }
+    let rate_ok = rate.hz().is_none_or(|hz| hz == diag.sample_rate);
+    let bits_ok = match bits {
+        LinuxBitDepth::Auto => true,
+        LinuxBitDepth::Bit16 => diag.bit_depth == 16,
+        LinuxBitDepth::Bit24 => diag.bit_depth >= 24,
+        LinuxBitDepth::Bit32 => diag.format_label == "32-bit float",
+    };
+    if !rate_ok || !bits_ok {
+        OutputRequestStatus::Unmet
+    } else if bits == LinuxBitDepth::Bit24 && diag.bit_depth == 32 {
+        OutputRequestStatus::CarriedIn32Bit
+    } else {
+        OutputRequestStatus::AsRequested
+    }
+}
+
+/// Aygıtın desteklediği bir yapılandırma aralığı.
+#[derive(Debug, Clone, Copy)]
+struct ConfigRange {
+    format: SampleFormat,
+    channels: u16,
+    min_rate: u32,
+    max_rate: u32,
+}
+
+/// Tercihe en uygun (hız, biçim, kanal) üçlüsü. İstenen hızın tam karşılanması bit
+/// derinliğinden önce gelir. Uygun aday yoksa `None`.
+fn pick_output_format(
+    ranges: impl IntoIterator<Item = ConfigRange>,
+    pref_sr: LinuxSampleRate,
+    pref_bits: LinuxBitDepth,
+) -> Option<(u32, SampleFormat, u16)> {
+    let target_sr = pref_sr.hz().unwrap_or(192_000);
+    let desired_bits = pref_bits.bits();
+    let mut best = None;
+    let mut best_score: i64 = -1;
+
+    for range in ranges {
+        let (min_sr, max_sr) = (range.min_rate, range.max_rate);
+        let candidate_sr = target_sr.min(max_sr).max(min_sr);
+        let channels = if range.channels >= 2 {
+            2
+        } else {
+            range.channels.max(1)
+        };
+        let sr_match_bonus: i64 = match pref_sr.hz() {
+            Some(exact) if candidate_sr == exact => 1_000_000,
+            Some(exact) => -((candidate_sr as i64 - exact as i64).abs()),
+            None => candidate_sr as i64,
+        };
+        let channel_bonus: i64 = if channels == 2 { 50_000 } else { 0 };
+        let score = sr_match_bonus + format_score(range.format, desired_bits) + channel_bonus;
+
+        if score > best_score {
+            best_score = score;
+            best = Some((candidate_sr, range.format, channels));
+        }
+    }
+    best
 }
 
 /// Bit derinliği tercihine göre aday biçimin puanı. cpal 0.15'te 24-bit biçim yoktur;
@@ -393,12 +480,65 @@ impl DspState {
     }
 }
 
-/// Çalan parçanın kaynak biçimi (tanılama rozeti için).
+/// Çalan parçanın, akışın kendisinden algılanan biçimi (rozet ve tanılama günlüğü için).
+/// `None` = akış bu bilgiyi vermiyor; tahmini bir değer yazılmaz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SourceInfo {
-    format: &'static str,
-    bits: u16,
-    sample_rate: u32,
+    codec: &'static str,
+    bits: Option<u32>,
+    sample_rate: Option<u32>,
+}
+
+const UNKNOWN: &str = "unknown";
+
+impl SourceInfo {
+    fn detect(params: &CodecParameters) -> Self {
+        let codec = match params.codec {
+            CODEC_TYPE_FLAC => "FLAC",
+            CODEC_TYPE_MP3 => "MP3",
+            _ => UNKNOWN,
+        };
+        Self {
+            codec,
+            bits: params.bits_per_sample.filter(|bits| *bits > 0),
+            sample_rate: params.sample_rate.filter(|rate| *rate > 0),
+        }
+    }
+
+    fn bits_label(&self) -> String {
+        self.bits
+            .map_or_else(|| UNKNOWN.to_string(), |bits| format!("{bits}-bit"))
+    }
+}
+
+/// Tanılama günlüğü satırı. Yalnızca sayısal kimlikler ve sabit etiketler alır; akış
+/// adresi ya da belirteç bu işleve hiç verilmez, Deezer'ın serbest metni de yazılmaz.
+fn source_diagnostic_line(
+    track_id: u64,
+    source: &SourceInfo,
+    used_fallback: Option<bool>,
+    deezer_format: &str,
+) -> String {
+    let rate = source
+        .sample_rate
+        .map_or_else(|| UNKNOWN.to_string(), |rate| format!("{rate} Hz"));
+    let fallback = match used_fallback {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => UNKNOWN,
+    };
+    let label = match deezer_format {
+        "FLAC" => "FLAC",
+        "MP3_320" => "MP3_320",
+        "MP3_128" => "MP3_128",
+        _ => UNKNOWN,
+    };
+    format!(
+        "[AudioEngine Linux] Kaynak teşhisi: track={track_id} codec={} bit_depth={} \
+         sample_rate={rate} fallback={fallback} deezer_label={label}",
+        source.codec,
+        source.bits_label()
+    )
 }
 
 struct RingBufferState {
@@ -681,10 +821,11 @@ impl AudioEngine {
         let out_khz = Self::format_khz(out_sr);
         match source {
             Some(src) => format!(
-                "{} • {}-bit / {} → {out_format} / {out_khz}",
-                src.format,
-                src.bits,
-                Self::format_khz(src.sample_rate)
+                "{} • {} / {} → {out_format} / {out_khz}",
+                src.codec,
+                src.bits_label(),
+                src.sample_rate
+                    .map_or_else(|| UNKNOWN.to_string(), Self::format_khz)
             ),
             None => format!("{out_format} / {out_khz}"),
         }
@@ -704,64 +845,25 @@ impl AudioEngine {
         pref_sr: LinuxSampleRate,
         pref_bits: LinuxBitDepth,
     ) -> (StreamConfig, SampleFormat) {
-        let default_sr = default_cfg.sample_rate().0;
-        let default_ch = default_cfg.channels();
-
-        let target_sr = pref_sr.hz().unwrap_or(192_000);
-        let desired_bits = pref_bits.bits();
-
-        let mut chosen_sr = default_sr;
-        let mut chosen_format = default_cfg.sample_format();
-        let mut chosen_channels = default_ch;
-        let mut best_score: i64 = -1;
-
-        if let Ok(ranges) = device.supported_output_configs() {
-            for range in ranges {
-                let fmt = range.sample_format();
-                let min_sr = range.min_sample_rate().0;
-                let max_sr = range.max_sample_rate().0;
-
-                let candidate_sr = if let Some(exact_sr) = pref_sr.hz() {
-                    if exact_sr >= min_sr && exact_sr <= max_sr {
-                        exact_sr
-                    } else if max_sr < exact_sr {
-                        max_sr
-                    } else {
-                        min_sr
-                    }
-                } else {
-                    max_sr.min(target_sr).max(min_sr)
-                };
-
-                let ch = if range.channels() >= 2 {
-                    2
-                } else {
-                    range.channels().max(1)
-                };
-
-                let sr_match_bonus: i64 = if let Some(exact_sr) = pref_sr.hz() {
-                    if candidate_sr == exact_sr {
-                        1_000_000
-                    } else {
-                        -((candidate_sr as i64 - exact_sr as i64).abs())
-                    }
-                } else {
-                    candidate_sr as i64
-                };
-
-                let bit_match_bonus = format_score(fmt, desired_bits);
-
-                let channel_bonus: i64 = if ch == 2 { 50_000 } else { 0 };
-                let score = sr_match_bonus + bit_match_bonus + channel_bonus;
-
-                if score > best_score {
-                    best_score = score;
-                    chosen_sr = candidate_sr;
-                    chosen_format = fmt;
-                    chosen_channels = ch;
-                }
-            }
-        }
+        let ranges: Vec<ConfigRange> = device
+            .supported_output_configs()
+            .map(|ranges| {
+                ranges
+                    .map(|range| ConfigRange {
+                        format: range.sample_format(),
+                        channels: range.channels(),
+                        min_rate: range.min_sample_rate().0,
+                        max_rate: range.max_sample_rate().0,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (chosen_sr, chosen_format, chosen_channels) =
+            pick_output_format(ranges, pref_sr, pref_bits).unwrap_or((
+                default_cfg.sample_rate().0,
+                default_cfg.sample_format(),
+                default_cfg.channels(),
+            ));
 
         let stream_cfg = StreamConfig {
             channels: chosen_channels,
@@ -1007,6 +1109,7 @@ impl AudioEngine {
             diag.active_device_name = target.device_name.clone();
             diag.sample_rate = sample_rate;
             diag.bit_depth = bits;
+            diag.format_label = format_label.clone();
             diag.channels = channels;
             diag.badge = Self::compose_badge(source.as_ref(), sample_rate, &format_label);
             diag.status_detail =
@@ -1022,6 +1125,7 @@ impl AudioEngine {
         if let Ok(mut diag) = self.diagnostics.lock() {
             diag.sample_rate = 0;
             diag.bit_depth = 0;
+            diag.format_label = String::new();
             diag.channels = 0;
             diag.badge = "Ses çıkışı yok".to_string();
             diag.status_detail = format!("Ses çıkışı açılamadı: {message}");
@@ -1361,7 +1465,7 @@ impl AudioEngine {
         stream_track_id: u64,
         stream_url: String,
         format_hint: String,
-        _cipher: String,
+        used_fallback: Option<bool>,
         fallback_duration_sec: f64,
     ) -> Result<(), String> {
         self.stop_signal.store(false, Ordering::SeqCst);
@@ -1421,7 +1525,6 @@ impl AudioEngine {
                 } else {
                     "mp3"
                 };
-                let source_format = if ext == "flac" { "FLAC" } else { "MP3" };
                 hint.with_extension(ext);
 
                 let probed = symphonia::default::get_probe()
@@ -1443,6 +1546,11 @@ impl AudioEngine {
 
                 let symphonia_track_id = track.id;
                 let total_src_frames = track.codec_params.n_frames.unwrap_or(0);
+                let source = SourceInfo::detect(&track.codec_params);
+                eprintln!(
+                    "{}",
+                    source_diagnostic_line(track_id, &source, used_fallback, &format_hint)
+                );
 
                 // Çıkış hızı halka kilidi altında okunur; yeniden kurulumla yarışmaz.
                 let (src_sr, initial_out_sr, source) = {
@@ -1453,15 +1561,11 @@ impl AudioEngine {
                         return Ok(());
                     }
                     let out_sr = rb.buffer_sample_rate.max(1);
-                    let src_sr = track.codec_params.sample_rate.unwrap_or(out_sr).max(1);
+                    // Hız bildirilmemişse yalnızca yeniden örnekleme için çıkış hızı varsayılır.
+                    let src_sr = source.sample_rate.unwrap_or(out_sr);
                     if total_src_frames > 0 {
                         rb.total_frames = rescale_frames(total_src_frames, src_sr, out_sr);
                     }
-                    let source = SourceInfo {
-                        format: source_format,
-                        bits: track.codec_params.bits_per_sample.unwrap_or(16) as u16,
-                        sample_rate: src_sr,
-                    };
                     rb.source = Some(source);
                     (src_sr, out_sr, source)
                 };
@@ -1572,7 +1676,7 @@ impl AudioEngine {
                                 return Err("Akıştan hiç ses çözülemedi".to_string());
                             }
                             // FLAC üst bilgisindeki kare sayısı kesindir; MP3'te tahmin olabilir.
-                            if source_format == "FLAC"
+                            if source.codec == "FLAC"
                                 && is_truncated(decoded_end_ts, total_src_frames, src_sr)
                             {
                                 return Err("Ses akışı eksik: parça erken bitti".to_string());
@@ -2088,12 +2192,17 @@ fn retarget_ring(
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioDiagnostics, DspState, LIMITER_THRESHOLD, MAX_CONSECUTIVE_DECODE_ERRORS,
-        MAX_CONSECUTIVE_STREAM_ERRORS, PushOutcome, RingBufferState, SampleFormat, SincResampler,
+        AudioDiagnostics, AudioEngine, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CodecParameters, DspState,
+        LIMITER_THRESHOLD, MAX_CONSECUTIVE_DECODE_ERRORS, MAX_CONSECUTIVE_STREAM_ERRORS,
+        PushOutcome, RingBufferState, SampleFormat, SincResampler, SourceInfo,
         SpatialAudioController, SpatialMode, SymphoniaError, build_stream_client,
         decode_error_is_fatal, download_stream, format_score, is_end_of_stream, is_truncated,
         mark_decoding_finished, push_frames, retarget_ring, sample_format_bits,
-        sample_format_label, soft_limit, stream_error_is_fatal,
+        sample_format_label, soft_limit, source_diagnostic_line, stream_error_is_fatal,
+    };
+    use super::{
+        ConfigRange, LinuxBitDepth, LinuxSampleRate, OutputRequestStatus, output_request_status,
+        pick_output_format,
     };
     use super::{curate_output_devices, parse_asound_cards};
     use std::io::{Cursor, Read, Write};
@@ -2372,6 +2481,152 @@ mod tests {
         assert!(!rb.loading && !rb.reports_playing(&playing));
         assert!(!rb.decoding_finished);
         assert!(!rb.fail_pending_load(3, &playing));
+    }
+
+    fn flac_source(bits: Option<u32>, sample_rate: Option<u32>) -> SourceInfo {
+        let mut params = CodecParameters::new();
+        params.for_codec(CODEC_TYPE_FLAC);
+        params.bits_per_sample = bits;
+        params.sample_rate = sample_rate;
+        SourceInfo::detect(&params)
+    }
+
+    #[test]
+    fn missing_source_properties_are_reported_as_unknown() {
+        let mut params = CodecParameters::new();
+        params.for_codec(CODEC_TYPE_MP3).with_sample_rate(44_100);
+        let mp3 = SourceInfo::detect(&params);
+        assert_eq!((mp3.codec, mp3.bits), ("MP3", None));
+        assert_eq!(
+            AudioEngine::compose_badge(Some(&mp3), 48_000, "32-bit float"),
+            "MP3 • unknown / 44.1 kHz → 32-bit float / 48 kHz"
+        );
+
+        let bare = SourceInfo::detect(&CodecParameters::new());
+        assert_eq!(
+            AudioEngine::compose_badge(Some(&bare), 48_000, "16-bit"),
+            "unknown • unknown / unknown → 16-bit / 48 kHz"
+        );
+        let line = source_diagnostic_line(1, &bare, None, "");
+        assert!(line.contains(
+            "codec=unknown bit_depth=unknown sample_rate=unknown fallback=unknown \
+             deezer_label=unknown"
+        ));
+        assert_eq!(flac_source(Some(0), Some(0)), flac_source(None, None));
+    }
+
+    #[test]
+    fn diagnostic_line_reports_source_and_never_echoes_free_text() {
+        let source = flac_source(Some(24), Some(96_000));
+        assert_eq!(
+            source_diagnostic_line(42, &source, Some(true), "FLAC"),
+            "[AudioEngine Linux] Kaynak teşhisi: track=42 codec=FLAC bit_depth=24-bit \
+             sample_rate=96000 Hz fallback=yes deezer_label=FLAC"
+        );
+        let line = source_diagnostic_line(
+            42,
+            &source,
+            Some(false),
+            "https://cdn.example/stream?token=gizli",
+        );
+        assert!(line.contains("fallback=no deezer_label=unknown"));
+        assert!(!line.contains("http") && !line.contains("gizli"));
+    }
+
+    #[test]
+    fn codec_comes_from_the_stream_even_when_the_label_says_otherwise() {
+        let stream =
+            MediaSourceStream::new(Box::new(Cursor::new(test_flac(3, 3))), Default::default());
+        let mut hint = symphonia::core::probe::Hint::new();
+        hint.with_extension("mp3");
+        let probed = symphonia::default::get_probe()
+            .format(&hint, stream, &Default::default(), &Default::default())
+            .expect("probe");
+
+        let source = SourceInfo::detect(&probed.format.tracks()[0].codec_params);
+        assert_eq!(source, flac_source(Some(16), Some(44_100)));
+    }
+
+    fn ranges(entries: &[(SampleFormat, u32, u32)]) -> Vec<ConfigRange> {
+        entries
+            .iter()
+            .map(|&(format, min_rate, max_rate)| ConfigRange {
+                format,
+                channels: 2,
+                min_rate,
+                max_rate,
+            })
+            .collect()
+    }
+
+    fn opened(rate: u32, format: SampleFormat) -> AudioDiagnostics {
+        AudioDiagnostics {
+            sample_rate: rate,
+            bit_depth: sample_format_bits(format),
+            format_label: sample_format_label(format),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn requesting_24_bit_192_khz_selects_and_reports_consistently() {
+        use SampleFormat::{F32, I16, I32};
+        let (rate, bits) = (LinuxSampleRate::Hz192000, LinuxBitDepth::Bit24);
+        let check = |entries: &[(SampleFormat, u32, u32)]| {
+            let (sr, format, channels) =
+                pick_output_format(ranges(entries), rate, bits).expect("aday");
+            assert_eq!(channels, 2);
+            let status = output_request_status(rate, bits, &opened(sr, format));
+            (sr, format, status)
+        };
+
+        // Tam destek: 24-bit, 32-bit akış içinde taşınır.
+        assert_eq!(
+            check(&[
+                (I16, 44_100, 192_000),
+                (I32, 44_100, 192_000),
+                (F32, 44_100, 192_000)
+            ]),
+            (192_000, I32, OutputRequestStatus::CarriedIn32Bit)
+        );
+        // Aygıt 48 kHz ile sınırlı: istek karşılanmadı.
+        assert_eq!(
+            check(&[(I16, 44_100, 48_000), (I32, 44_100, 48_000)]),
+            (48_000, I32, OutputRequestStatus::Unmet)
+        );
+        // Hız önceliklidir; yalnız 16-bit 192 kHz varsa bit isteği karşılanmaz.
+        assert_eq!(
+            check(&[(I16, 192_000, 192_000), (I32, 48_000, 48_000)]),
+            (192_000, I16, OutputRequestStatus::Unmet)
+        );
+    }
+
+    #[test]
+    fn request_status_covers_float_auto_and_closed_output() {
+        use LinuxBitDepth as Bits;
+        use LinuxSampleRate as Rate;
+        use OutputRequestStatus::{AsRequested, Unmet};
+        let status =
+            |rate, bits, format| output_request_status(rate, bits, &opened(48_000, format));
+
+        assert_eq!(
+            status(Rate::Auto, Bits::Auto, SampleFormat::I16),
+            AsRequested
+        );
+        assert_eq!(
+            status(Rate::Hz48000, Bits::Bit16, SampleFormat::I16),
+            AsRequested
+        );
+        assert_eq!(status(Rate::Auto, Bits::Bit16, SampleFormat::I32), Unmet);
+        assert_eq!(
+            status(Rate::Auto, Bits::Bit32, SampleFormat::F32),
+            AsRequested
+        );
+        assert_eq!(status(Rate::Auto, Bits::Bit32, SampleFormat::I32), Unmet);
+        assert_eq!(
+            output_request_status(Rate::Hz192000, Bits::Bit24, &AudioDiagnostics::default()),
+            AsRequested
+        );
     }
 
     /// Tek isteğe yanıt veren yerel sunucu. Parçalar arasında `gap` kadar bekler.
