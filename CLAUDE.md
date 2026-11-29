@@ -19,7 +19,7 @@ cargo clippy
 cargo fmt
 ```
 
-Tests exist only as inline `#[cfg(test)]` modules (in `main.rs`, `lyrics.rs`, `integrations.rs`, `audio_engine_linux.rs`, `webview_bridge_linux.rs`). Some of them are Linux-only because their modules are.
+Tests exist only as inline `#[cfg(test)]` modules (in `main.rs`, `cover_cache.rs`, `lyrics.rs`, `integrations.rs`, `audio_engine_linux.rs`, `webview_bridge_linux.rs`). Some of them are Linux-only because their modules are.
 
 Linux build deps: GTK 3, WebKitGTK 4.1 dev libraries, plus GStreamer plugins (base/good/bad/ugly/libav) at runtime. Windows needs the MSVC toolchain, the VS Build Tools C++ workload and the WebView2 runtime. `.cargo/config.toml` raises the main-thread stack to 8 MB on MSVC.
 
@@ -47,12 +47,13 @@ Both variants must expose the same public API used by `main.rs` and `settings_mo
 ### UI and event loop (`main.rs`, `settings_modal.rs`)
 - `NocturneApp` is one large GPUI view that holds all app state. `settings_modal.rs` is a second `impl NocturneApp` block that renders the unified settings modal (theme, language, integrations, device/WASAPI/Linux output format, stream quality, spatial, EQ).
 - A `cx.spawn` loop ticks every ~33 ms. On each tick it calls `engine.pump()`, drains `engine.rx` (`EngineEvent`s from the webview bridge) and `bg_rx` (`BgTaskResult`s from worker threads), then calls `cx.notify()` when something changed.
-- Blocking work (Deezer public API search/browse via `reqwest::blocking`, artwork/thumbnail caching, device scans) runs on `std::thread`s that send a `BgTaskResult` back over `bg_tx`. Follow this pattern for new background work instead of blocking the render.
+- Blocking work (Deezer public API search/browse via `reqwest::blocking`, cover-art loading, device scans) runs on `std::thread`s that send a `BgTaskResult` back over `bg_tx`. Follow this pattern for new background work instead of blocking the render.
 - Navigation is a `BrowseRoute` history (`nav_history` / `nav_cursor`) that drives Back/Forward.
 - `AppConfig` is persisted as JSON (`config.json` in the data dir) with a debounced save (`config_save_deadline`). New fields need `#[serde(default)]` so older configs still load.
 
 ### Other modules
 - `integrations.rs`: Discord Rich Presence (IPC frames), Last.fm (signed API calls, auth flow, offline scrobble queue persisted to disk) and the GitHub Releases update checker (picks a platform-specific asset). Credentials resolve in this order: `credentials.json` in the data dir, then the compile-time `option_env!("NOCTURNE_DISCORD_APP_ID" | "NOCTURNE_LASTFM_API_KEY" | "NOCTURNE_LASTFM_SHARED_SECRET")`, then the obfuscated built-in defaults. On Windows, secrets on disk are protected with DPAPI.
+- `cover_cache.rs`: the only path for cover art. `CoverCache::lookup(url)` never blocks: it returns a decoded `RenderImage` from the memory LRU (280 entries / 64 MB) or queues a load (disk LRU in `cache/covers`, 200 MB by mtime, then HTTP; one job per URL) and returns `None`, so the caller draws its placeholder. Workers send `BgTaskResult::CoverResolved` to trigger a repaint. Draw covers with `img(cover.image)`, never `img(path_or_url)`: GPUI's global asset cache never evicts. `render` must release evicted textures via `take_retired()` + `window.drop_image`.
 - `lyrics.rs`: fetches lyrics from LRCLIB, parses LRC, finds the active line, caches to disk, and translates lyrics in parallel chunks.
 - `i18n.rs`: `text(language, key)`. **The key is the Turkish source string**, and each entry maps to a fixed 10-element array in locale order (tr, en, de, fr, es, ru, az, ar, ja, zh). To add a UI string, add a match arm with all 10 translations. A missing key falls back to the key itself.
 - `theme.rs`: `ThemeId` → `ThemePalette`.

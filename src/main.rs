@@ -14,6 +14,7 @@ mod linux_auth_window;
 #[cfg(target_os = "linux")]
 mod mpris_linux;
 
+mod cover_cache;
 mod i18n;
 mod icons;
 mod integrations;
@@ -33,6 +34,7 @@ use audio_engine::{AudioDiagnostics, AudioEngine, AudioOutputDevice, OutputShare
 #[cfg(target_os = "linux")]
 use audio_engine::{LinuxBitDepth, LinuxSampleRate};
 use chrono::Timelike;
+use cover_cache::CoverCache;
 use gpui::{
     App, Bounds, Context, ElementId, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, NavigationDirection, ParentElement,
@@ -45,12 +47,11 @@ use integrations::{DiscordRpcManager, LastFmManager, UpdateCheckState, UpdateChe
 use lyrics::{LyricsManager, LyricsState, LyricsTranslationSnapshot, active_line_index};
 use serde::{Deserialize, Serialize};
 use settings_modal::SettingsTab;
-use std::collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
+use std::collections::HashSet;
 use std::fs;
-use std::hash::{Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use theme::{ThemeId, ThemePalette};
@@ -298,113 +299,6 @@ fn save_eq_presets(presets: &[EqPreset]) {
     }
 }
 
-const ARTWORK_CACHE_LIMIT: usize = 320;
-const ARTWORK_CACHE_MAX_AGE_DAYS: u64 = 30;
-
-fn cleanup_artwork_cache() {
-    let cache_dir = data_dir().join("ArtworkCache");
-    let Ok(entries) = fs::read_dir(&cache_dir) else {
-        return;
-    };
-
-    let mut files: Vec<(SystemTime, PathBuf)> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            if !path.is_file() {
-                return None;
-            }
-            let modified = entry.metadata().ok()?.modified().ok()?;
-            Some((modified, path))
-        })
-        .collect();
-
-    files.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
-    let max_age = Duration::from_secs(ARTWORK_CACHE_MAX_AGE_DAYS * 24 * 60 * 60);
-    let now = SystemTime::now();
-
-    for (index, (modified, path)) in files.into_iter().enumerate() {
-        let stale = now.duration_since(modified).unwrap_or_default() > max_age;
-        if index >= ARTWORK_CACHE_LIMIT || stale {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
-struct ThumbLoader {
-    queue: Arc<(Mutex<VecDeque<String>>, Condvar)>,
-}
-
-impl ThumbLoader {
-    fn new(tx: Sender<BgTaskResult>) -> Self {
-        let queue = Arc::new((Mutex::new(VecDeque::<String>::new()), Condvar::new()));
-        let cache_dir = data_dir().join("ArtworkCache");
-        let _ = fs::create_dir_all(&cache_dir);
-
-        for _ in 0..4 {
-            let q = Arc::clone(&queue);
-            let tx_worker = tx.clone();
-            let dir = cache_dir.clone();
-            thread::spawn(move || {
-                let client = reqwest::blocking::Client::builder()
-                    .timeout(Duration::from_secs(10))
-                    .build()
-                    .unwrap_or_else(|_| reqwest::blocking::Client::new());
-
-                loop {
-                    let url = {
-                        let (lock, cvar) = &*q;
-                        let mut guard = match lock.lock() {
-                            Ok(g) => g,
-                            Err(poisoned) => poisoned.into_inner(),
-                        };
-                        while guard.is_empty() {
-                            guard = match cvar.wait(guard) {
-                                Ok(g) => g,
-                                Err(poisoned) => poisoned.into_inner(),
-                            };
-                        }
-                        guard.pop_front()
-                    };
-
-                    let Some(url) = url else { continue };
-                    let target_path = Self::cache_path_for(&dir, &url);
-                    if target_path.exists() {
-                        let _ = tx_worker.send(BgTaskResult::ThumbCached(url, target_path));
-                        continue;
-                    }
-
-                    if let Ok(resp) = client.get(&url).send()
-                        && resp.status().is_success()
-                        && let Ok(bytes) = resp.bytes()
-                        && fs::write(&target_path, &bytes).is_ok()
-                    {
-                        let _ = tx_worker.send(BgTaskResult::ThumbCached(url, target_path));
-                    }
-                }
-            });
-        }
-
-        Self { queue }
-    }
-
-    fn cache_path_for(cache_dir: &Path, url: &str) -> PathBuf {
-        let mut hasher = DefaultHasher::new();
-        url.hash(&mut hasher);
-        cache_dir.join(format!("art_{:x}.jpg", hasher.finish()))
-    }
-
-    fn enqueue(&self, url: String) {
-        let (lock, cvar) = &*self.queue;
-        let mut guard = match lock.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        guard.push_front(url);
-        cvar.notify_one();
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BrowseRoute {
     Home,
@@ -550,8 +444,7 @@ pub enum BgTaskResult {
     HomeGenreTracks(String, Vec<DeezerTrackItem>),
     HomeLovedTracks(Vec<DeezerTrackItem>),
     LovedTrackIds(Vec<u64>),
-    ArtworkCached(String, PathBuf, Option<u32>),
-    ThumbCached(String, PathBuf),
+    CoverResolved,
     AudioDevices(Vec<AudioOutputDevice>),
 }
 
@@ -578,9 +471,8 @@ pub struct NocturneApp {
     pub bg_tx: Sender<BgTaskResult>,
     pub bg_rx: Receiver<BgTaskResult>,
 
-    // Tema & Dinamik Kapak Rengi
+    // Tema
     pub theme_id: ThemeId,
-    pub cover_ambient_rgb: Option<u32>,
 
     // Arama & Katalog & Çalma Listeleri
     pub search_query: String,
@@ -615,10 +507,8 @@ pub struct NocturneApp {
     nav_history: Vec<BrowseRoute>,
     nav_cursor: usize,
 
-    // Satır Kapak Önbelleği
-    thumb_loader: ThumbLoader,
-    pub thumb_cache: HashMap<String, Arc<Path>>,
-    thumb_requested: HashSet<String>,
+    // Kapak Önbelleği (bellek + disk)
+    covers: CoverCache,
 
     // Akıllı Sıra (Queue) & Otomatik Geçiş & Şarkı Sözleri
     pub queue: Vec<DeezerTrackItem>,
@@ -637,8 +527,8 @@ pub struct NocturneApp {
     pending_eq_reapply_last: Option<Instant>,
 
     // Görsel & Ses Durumu
+    /// Oynatılan parçanın kapak adresi; görsel `covers` içinden okunur.
     pub cached_artwork_url: String,
-    pub cached_artwork_path: Option<PathBuf>,
     pub volume: f32,
     pub muted: bool,
     pub volume_before_mute: f32,
@@ -759,14 +649,17 @@ impl NocturneApp {
         let updater_state = updater.state();
 
         let (bg_tx, bg_rx) = mpsc::channel();
-        let thumb_loader = ThumbLoader::new(bg_tx.clone());
+        let cover_tx = bg_tx.clone();
+        let covers = CoverCache::new(data_dir().join("cache").join("covers"), move |_| {
+            let _ = cover_tx.send(BgTaskResult::CoverResolved);
+        });
 
         let initial_category = text(cfg.language, "Ana Sayfa");
         let initial_route = BrowseRoute::Home;
 
         Self::spawn_home_tracks(bg_tx.clone());
         Self::spawn_device_scan(bg_tx.clone());
-        thread::spawn(cleanup_artwork_cache);
+        thread::spawn(|| cover_cache::remove_legacy_cache(&data_dir().join("ArtworkCache")));
 
         let init_bands = cfg.eq_bands;
         let init_eq_enabled = cfg.eq_enabled;
@@ -812,8 +705,6 @@ impl NocturneApp {
                                     if track_changed {
                                         app.last_scrolled_lyric_idx = None;
                                         app.cached_artwork_url.clear();
-                                        app.cached_artwork_path = None;
-                                        app.cover_ambient_rgb = None;
                                     }
 
                                     if st.track_id > 0 {
@@ -834,12 +725,6 @@ impl NocturneApp {
                                     {
                                         state_changed = true;
                                         app.cached_artwork_url = st.artwork.clone();
-                                        app.cached_artwork_path = None;
-                                        app.cover_ambient_rgb = None;
-                                        Self::spawn_artwork_download(
-                                            st.artwork.clone(),
-                                            app.bg_tx.clone(),
-                                        );
                                     }
 
                                     if st.duration > 0.0 {
@@ -1137,7 +1022,7 @@ impl NocturneApp {
                                 app.next_page_url = next;
                             }
                             BgTaskResult::HomeTracks(items) => {
-                                app.queue_thumbnails_for(&items);
+                                app.prefetch_covers(&items);
                                 app.home_tracks = items;
                                 app.home_tracks_loading = false;
                                 if app.autoplay_after_home_fetch {
@@ -1257,16 +1142,7 @@ impl NocturneApp {
                                 app.liked_track_ids.extend(ids);
                                 should_notify = true;
                             }
-                            BgTaskResult::ArtworkCached(url, path, ambient) => {
-                                app.thumb_cache.insert(url.clone(), Arc::from(path.clone()));
-                                if url == app.cached_artwork_url {
-                                    app.cached_artwork_path = Some(path);
-                                    app.cover_ambient_rgb = ambient;
-                                    should_notify = true;
-                                }
-                            }
-                            BgTaskResult::ThumbCached(url, path) => {
-                                app.thumb_cache.insert(url, Arc::from(path));
+                            BgTaskResult::CoverResolved => {
                                 should_notify = true;
                             }
                             BgTaskResult::AudioDevices(mut devs) => {
@@ -1469,7 +1345,6 @@ impl NocturneApp {
             bg_tx,
             bg_rx,
             theme_id: cfg.theme,
-            cover_ambient_rgb: None,
             search_query: String::new(),
             search_focused: true,
             is_searching: true,
@@ -1499,9 +1374,7 @@ impl NocturneApp {
             active_category: initial_category.into(),
             nav_history: vec![initial_route],
             nav_cursor: 0,
-            thumb_loader,
-            thumb_cache: HashMap::new(),
-            thumb_requested: HashSet::new(),
+            covers,
             queue: Vec::new(),
             queue_index: None,
             target_track_id: 0,
@@ -1517,7 +1390,6 @@ impl NocturneApp {
             pending_eq_reapply_until: None,
             pending_eq_reapply_last: None,
             cached_artwork_url: String::new(),
-            cached_artwork_path: None,
             volume: init_vol,
             muted: false,
             volume_before_mute: init_vol,
@@ -1560,20 +1432,10 @@ impl NocturneApp {
         });
     }
 
-    fn request_thumbnail(&mut self, url: &str) {
-        let url = url.trim();
-        if url.is_empty()
-            || self.thumb_cache.contains_key(url)
-            || !self.thumb_requested.insert(url.to_string())
-        {
-            return;
-        }
-        self.thumb_loader.enqueue(url.to_string());
-    }
-
-    fn queue_thumbnails_for(&mut self, tracks: &[DeezerTrackItem]) {
+    /// Henüz çizilmeyen parçaların kapaklarını önceden yükletir.
+    fn prefetch_covers(&self, tracks: &[DeezerTrackItem]) {
         for track in tracks {
-            self.request_thumbnail(track.album.best_cover_url());
+            let _ = self.covers.lookup(track.album.best_cover_url());
         }
     }
 
@@ -2002,34 +1864,6 @@ impl NocturneApp {
             .translate_lines(&source_lines, self.language.translation_code());
     }
 
-    fn extract_dominant_color(path: &Path) -> Option<u32> {
-        let img = image::open(path).ok()?.thumbnail(32, 32).to_rgb8();
-        let mut r_sum = 0u64;
-        let mut g_sum = 0u64;
-        let mut b_sum = 0u64;
-        let mut weight_sum = 0u64;
-
-        for p in img.pixels() {
-            let [r, g, b] = p.0;
-            let max_c = r.max(g).max(b) as u64;
-            let min_c = r.min(g).min(b) as u64;
-            let sat = max_c.saturating_sub(min_c);
-            let w = 1 + (sat * sat) / 64;
-            r_sum += r as u64 * w;
-            g_sum += g as u64 * w;
-            b_sum += b as u64 * w;
-            weight_sum += w;
-        }
-
-        if weight_sum == 0 {
-            return None;
-        }
-        let r = ((r_sum / weight_sum) as u32).min(255);
-        let g = ((g_sum / weight_sum) as u32).min(255);
-        let b = ((b_sum / weight_sum) as u32).min(255);
-        Some((r << 16) | (g << 8) | b)
-    }
-
     fn rgba_with_alpha(rgb_hex: u32, alpha: u8) -> Rgba {
         rgba((rgb_hex << 8) | (alpha as u32))
     }
@@ -2233,32 +2067,6 @@ impl NocturneApp {
                 return;
             }
             let _ = tx.send(BgTaskResult::SearchResults(Vec::new()));
-        });
-    }
-
-    fn spawn_artwork_download(url: String, tx: Sender<BgTaskResult>) {
-        thread::spawn(move || {
-            let mut hasher = DefaultHasher::new();
-            url.hash(&mut hasher);
-            let file_name = format!("art_{:x}.jpg", hasher.finish());
-
-            let cache_dir = data_dir().join("ArtworkCache");
-            let _ = fs::create_dir_all(&cache_dir);
-            let target_path = cache_dir.join(file_name);
-
-            if target_path.exists() {
-                let dom = Self::extract_dominant_color(&target_path);
-                let _ = tx.send(BgTaskResult::ArtworkCached(url, target_path, dom));
-                return;
-            }
-
-            if let Ok(resp) = reqwest::blocking::get(&url)
-                && let Ok(bytes) = resp.bytes()
-                && fs::write(&target_path, &bytes).is_ok()
-            {
-                let dom = Self::extract_dominant_color(&target_path);
-                let _ = tx.send(BgTaskResult::ArtworkCached(url, target_path, dom));
-            }
         });
     }
 
@@ -2986,20 +2794,7 @@ impl NocturneApp {
         self.lyrics
             .fetch_for_track(&track.title, &track.artist.name, track.duration as f64);
 
-        if !track.album.cover_medium.is_empty() {
-            if track.album.cover_medium != self.cached_artwork_url {
-                self.cached_artwork_url = track.album.cover_medium.clone();
-                self.cached_artwork_path = self
-                    .thumb_cache
-                    .get(&track.album.cover_medium)
-                    .map(|path| path.to_path_buf());
-                Self::spawn_artwork_download(track.album.cover_medium.clone(), self.bg_tx.clone());
-            }
-        } else {
-            self.cached_artwork_url.clear();
-            self.cached_artwork_path = None;
-            self.cover_ambient_rgb = None;
-        }
+        self.cached_artwork_url = track.album.best_cover_url().to_string();
     }
 
     fn start_from_current_list(&mut self, start_idx: usize, shuffle: bool) {
@@ -3919,9 +3714,8 @@ impl NocturneApp {
                                         } else {
                                             format!("{artist} • {album}")
                                         };
-                                        let cover_url = track.album.best_cover_url();
-                                        let thumb_path = self.thumb_cache.get(cover_url).cloned();
-                                        let has_thumb = thumb_path.is_some();
+                                        let cover = self.covers.lookup(track.album.best_cover_url());
+                                        let has_cover = cover.is_some();
                                         let track_entity = cx.entity();
                                         let favorite_entity = cx.entity();
                                         let playlist_entity = cx.entity();
@@ -3961,10 +3755,10 @@ impl NocturneApp {
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .when_some(thumb_path, |cover_box, path| {
-                                                        cover_box.child(img(path).size_full())
+                                                    .when_some(cover, |cover_box, cover| {
+                                                        cover_box.child(img(cover.image).size_full())
                                                     })
-                                                    .when(!has_thumb, |cover_box| {
+                                                    .when(!has_cover, |cover_box| {
                                                         cover_box.child(lucide_icon(
                                                             "music",
                                                             15.0,
@@ -4101,8 +3895,16 @@ impl Focusable for NocturneApp {
 impl Render for NocturneApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_window_state(window);
+        // Yeni kare kurulmadan önce, bellekten atılan kapakların GPU dokusunu bırak.
+        for image in self.covers.take_retired() {
+            let _ = window.drop_image(image);
+        }
         let pal = self.theme_id.palette();
-        let ambient_hex = self.cover_ambient_rgb.unwrap_or(pal.accent);
+        let now_playing_cover = self.covers.lookup(&self.cached_artwork_url);
+        let ambient_hex = now_playing_cover
+            .as_ref()
+            .and_then(|cover| cover.ambient)
+            .unwrap_or(pal.accent);
         let can_back = self.can_navigate_back();
         let can_forward = self.can_navigate_forward();
 
@@ -5046,9 +4848,6 @@ impl Render for NocturneApp {
                                                                     .id(idx)
                                                                     .h(px(ui::TRACK_ROW_SLOT));
                                                             };
-                                                            this.request_thumbnail(
-                                                                &track.album.cover_medium,
-                                                            );
                                             let track_id = track.id;
                                             let t_title = track.title.clone();
                                             let artist_clone = track.artist.clone();
@@ -5058,10 +4857,10 @@ impl Render for NocturneApp {
                                             let t_dur_sec = track.duration as f64;
                                             let is_current = active_queue_id == track_id;
                                             let is_liked = this.liked_track_ids.contains(&track_id);
-                                            let thumb_path = this
-                                                .thumb_cache
-                                                .get(&track.album.cover_medium)
-                                                .cloned();
+                                            let cover = this
+                                                .covers
+                                                .lookup(track.album.best_cover_url());
+                                            let has_cover = cover.is_some();
                                             let row_entity = app_entity.clone();
                                             let artist_entity = app_entity.clone();
                                             let album_entity_for_click = app_entity.clone();
@@ -5171,18 +4970,13 @@ impl Render for NocturneApp {
                                                                 .flex()
                                                                 .items_center()
                                                                 .justify_center()
-                                                                .when_some(
-                                                                    thumb_path,
-                                                                    |cover_box, path| {
-                                                                        cover_box.child(
-                                                                            img(path).size_full(),
-                                                                        )
-                                                                    },
-                                                                )
+                                                                .when_some(cover, |cover_box, cover| {
+                                                                    cover_box.child(
+                                                                        img(cover.image).size_full(),
+                                                                    )
+                                                                })
                                                                 .when(
-                                                                    !this.thumb_cache.contains_key(
-                                                                        &track.album.cover_medium,
-                                                                    ),
+                                                                    !has_cover,
                                                                     |cover_box| {
                                                                         cover_box.child(
                                                                             lucide_icon(
@@ -5879,15 +5673,11 @@ impl Render for NocturneApp {
                                                     else {
                                                         return div().id(q_idx).h(px(ui::QUEUE_ROW_H));
                                                     };
-                                                    this.request_thumbnail(
-                                                        &q_track.album.cover_medium,
-                                                    );
                                                     let is_q_cur = this.queue_index == Some(q_idx);
-                                                    let q_thumb = this
-                                                        .thumb_cache
-                                                        .get(&q_track.album.cover_medium)
-                                                        .cloned();
-                                                    let has_q_thumb = q_thumb.is_some();
+                                                    let q_cover = this
+                                                        .covers
+                                                        .lookup(q_track.album.best_cover_url());
+                                                    let has_q_cover = q_cover.is_some();
                                                     let play_entity = queue_entity.clone();
                                                     let remove_entity = queue_entity.clone();
                                                     // Kenarlıksız satır: çalan öğe ton kabında.
@@ -5957,11 +5747,11 @@ impl Render for NocturneApp {
                                                                 .flex()
                                                                 .items_center()
                                                                 .justify_center()
-                                                                .when_some(q_thumb, |cover, path| {
-                                                                    cover.child(img(path).size_full())
+                                                                .when_some(q_cover, |cover_box, cover| {
+                                                                    cover_box.child(img(cover.image).size_full())
                                                                 })
-                                                                .when(!has_q_thumb, |cover| {
-                                                                    cover.child(lucide_icon(
+                                                                .when(!has_q_cover, |cover_box| {
+                                                                    cover_box.child(lucide_icon(
                                                                         "music",
                                                                         13.0,
                                                                         rgb(pal.text_muted),
@@ -6052,13 +5842,10 @@ impl Render for NocturneApp {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .when_some(
-                                                self.cached_artwork_path.clone(),
-                                                |box_div, path| {
-                                                    box_div.child(img(path).size_full())
-                                                },
-                                            )
-                                            .when(self.cached_artwork_path.is_none(), |box_div| {
+                                            .when_some(now_playing_cover.clone(), |box_div, cover| {
+                                                box_div.child(img(cover.image).size_full())
+                                            })
+                                            .when(now_playing_cover.is_none(), |box_div| {
                                                 box_div.child(
                                                     div()
                                                         .flex()
