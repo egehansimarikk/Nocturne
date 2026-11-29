@@ -94,7 +94,7 @@ A per-user install places the binary in `~/.local/bin`; make sure that directory
 
 > **GStreamer:** For WebKitGTK media support, install the `base`, `good`, `bad`, `ugly` and `libav` plugin sets. The `.deb` and `.rpm` packages only *recommend* plugins (the `.rpm` lists just `base`, `good` and `bad-free`), so check that they are installed.
 
-> **Updating on Linux:** The in-app updater prefers the `.deb` file on every distribution. If you installed from the `.rpm` or `.tar.gz`, download the matching file from GitHub Releases instead.
+> **Updating on Linux:** The in-app updater downloads the file that matches your installation: `.deb` if Nocturne is registered with `dpkg`, `.rpm` if it is registered with `rpm`, and `nocturne-linux-x86_64.tar.gz` otherwise (an AppImage looks for an `.AppImage` first). It only downloads the file; you still install it yourself. If you keep a `.tar.gz` copy next to an installed package, the updater offers the package.
 
 **Uninstall:** `sudo apt remove nocturne-deezer`, `sudo dnf remove nocturne-deezer`, or `./uninstall.sh` from the extracted archive. Your settings and cache in `~/.local/share/Nocturne` are not removed.
 
@@ -244,7 +244,7 @@ Kullanıcıya özel kurulum, programı `~/.local/bin` dizinine koyar; bu dizinin
 
 > **GStreamer:** WebKitGTK medya desteği için `base`, `good`, `bad`, `ugly` ve `libav` eklenti setlerini kurun. `.deb` ve `.rpm` paketleri eklentileri yalnızca *önerir* (`.rpm` sadece `base`, `good` ve `bad-free` setlerini listeler); kurulu olduklarını kontrol edin.
 
-> **Linux'ta güncelleme:** Uygulama içi güncelleyici her dağıtımda `.deb` dosyasını tercih eder. `.rpm` veya `.tar.gz` ile kurduysanız uygun dosyayı GitHub Releases sayfasından indirin.
+> **Linux'ta güncelleme:** Uygulama içi güncelleyici kurulumunuza uyan dosyayı indirir: Nocturne `dpkg`'de kayıtlıysa `.deb`, `rpm`'de kayıtlıysa `.rpm`, aksi halde `nocturne-linux-x86_64.tar.gz` (AppImage önce `.AppImage` arar). Dosya yalnızca indirilir; kurulumu siz yaparsınız. Kurulu bir paketin yanında `.tar.gz` kopyası kullanıyorsanız güncelleyici paketi önerir.
 
 **Kaldırma:** `sudo apt remove nocturne-deezer`, `sudo dnf remove nocturne-deezer` veya açtığınız arşivdeki `./uninstall.sh`. `~/.local/share/Nocturne` içindeki ayarlarınız ve önbelleğiniz silinmez.
 

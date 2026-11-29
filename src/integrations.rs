@@ -1898,7 +1898,7 @@ impl UpdateChecker {
             .trim()
             .to_string();
 
-        let asset = select_platform_installer_asset(&json);
+        let asset = select_installer_asset(&json, &platform_asset_priorities());
         let download_url = asset
             .as_ref()
             .map(|(url, _, _)| url.clone())
@@ -1915,13 +1915,17 @@ impl UpdateChecker {
     }
 }
 
-fn select_platform_installer_asset(
+/// Küçük harfe çevrilmiş asset adını sınar.
+type AssetMatcher = fn(&str) -> bool;
+
+/// `priorities` sırasındaki ilk eşleşen asset'i döndürür: (adres, ad, boyut).
+fn select_installer_asset(
     json: &serde_json::Value,
+    priorities: &[AssetMatcher],
 ) -> Option<(String, String, Option<u64>)> {
     let assets = json.get("assets")?.as_array()?;
-    let candidates = platform_asset_priorities();
 
-    for matches in candidates {
+    for matches in priorities {
         for asset in assets {
             let name = asset
                 .get("name")
@@ -1944,30 +1948,148 @@ fn select_platform_installer_asset(
     None
 }
 
+/// Nocturne'ün Linux'ta nasıl kurulduğu; hangi sürüm dosyasının indirileceğini belirler.
 #[cfg(target_os = "linux")]
-fn platform_asset_priorities() -> Vec<Box<dyn Fn(&str) -> bool>> {
-    vec![
-        Box::new(|name| name.ends_with(".appimage")),
-        // Paket adıyla eşleştir: eski "nocturne_*.deb" / "nocturne-*.rpm" adları seçilmemeli.
-        Box::new(|name| name.starts_with("nocturne-deezer_") && name.ends_with(".deb")),
-        Box::new(|name| name == "nocturne-linux-x86_64.tar.gz"),
-        Box::new(|name| name.starts_with("nocturne-deezer-") && name.ends_with(".rpm")),
-    ]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallKind {
+    AppImage,
+    Deb,
+    Rpm,
+    /// `.tar.gz` / elle kurulum: hiçbir paket yöneticisinde kayıtlı değil.
+    Tarball,
+}
+
+/// Sistemde bulunan paket araçları (kurulum türünden bağımsız).
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PackageTools {
+    dpkg: bool,
+    rpm: bool,
+}
+
+#[cfg(target_os = "linux")]
+const LINUX_PACKAGE_NAME: &str = "nocturne-deezer";
+/// v0.2.2 ve öncesinin paket adı. Debian tabanlı depolarda aynı adlı ilgisiz bir
+/// uygulama olduğundan yalnızca ana sayfası bu projeyi gösteriyorsa sayılır.
+#[cfg(target_os = "linux")]
+const LEGACY_LINUX_PACKAGE_NAME: &str = "nocturne";
+#[cfg(target_os = "linux")]
+const PROJECT_HOMEPAGE: &str = "https://github.com/egehansimarikk/Nocturne";
+
+/// `query(program, args)` komut başarıyla biterse standart çıktısını döndürür.
+#[cfg(target_os = "linux")]
+fn detect_install_kind(
+    appimage: Option<&std::ffi::OsStr>,
+    query: impl Fn(&str, &[&str]) -> Option<String>,
+) -> InstallKind {
+    if appimage.is_some_and(|value| !value.is_empty()) {
+        return InstallKind::AppImage;
+    }
+
+    // Çıktı: "<istek> <hata> <durum>\t<ana sayfa>". Kaldırılıp ayarları kalan
+    // paket ("deinstall ok config-files") kurulu sayılmaz.
+    let in_dpkg = |package: &str| {
+        let format = "-f=${Status}\t${Homepage}";
+        let output = query("dpkg-query", &["-W", format, package])?;
+        let (status, homepage) = output.trim_end().split_once('\t').unwrap_or((&output, ""));
+        status
+            .trim()
+            .ends_with(" ok installed")
+            .then(|| homepage.to_string())
+    };
+    // `rpm -q` paket kurulu değilse hata koduyla çıkar.
+    let in_rpm = |package: &str| query("rpm", &["-q", "--qf", "%{URL}", package]);
+    let is_ours = |homepage: String| homepage.trim().trim_end_matches('/') == PROJECT_HOMEPAGE;
+
+    if in_dpkg(LINUX_PACKAGE_NAME).is_some()
+        || in_dpkg(LEGACY_LINUX_PACKAGE_NAME).is_some_and(is_ours)
+    {
+        InstallKind::Deb
+    } else if in_rpm(LINUX_PACKAGE_NAME).is_some()
+        || in_rpm(LEGACY_LINUX_PACKAGE_NAME).is_some_and(is_ours)
+    {
+        InstallKind::Rpm
+    } else {
+        InstallKind::Tarball
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_package_query(program: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn installed_package_tools() -> PackageTools {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let exists = |tool: &str| std::env::split_paths(&path).any(|dir| dir.join(tool).is_file());
+    PackageTools {
+        dpkg: exists("dpkg"),
+        rpm: exists("rpm"),
+    }
+}
+
+/// Kurulum türüne göre aranacak dosyalar, öncelik sırasıyla. Hiçbiri yoksa sürüm
+/// sayfası açılır.
+#[cfg(target_os = "linux")]
+fn linux_asset_priorities(kind: InstallKind, tools: PackageTools) -> Vec<AssetMatcher> {
+    // Eski "nocturne_*" / "nocturne-<sürüm>" adları hiçbir kalıba uymamalı.
+    let appimage: AssetMatcher =
+        |name| name.ends_with(".appimage") && !name.starts_with("nocturne_");
+    let deb: AssetMatcher = |name| name.starts_with("nocturne-deezer_") && name.ends_with(".deb");
+    let rpm: AssetMatcher = |name| name.starts_with("nocturne-deezer-") && name.ends_with(".rpm");
+    let tarball: AssetMatcher = |name| name == "nocturne-linux-x86_64.tar.gz";
+
+    match kind {
+        InstallKind::AppImage => {
+            let native = if tools.dpkg {
+                Some(deb)
+            } else if tools.rpm {
+                Some(rpm)
+            } else {
+                None
+            };
+            std::iter::once(appimage)
+                .chain(native)
+                .chain([tarball])
+                .collect()
+        }
+        InstallKind::Deb => vec![deb, tarball],
+        InstallKind::Rpm => vec![rpm, tarball],
+        // Elle kurulumun yanına paket kurmak ikinci bir kopya oluşturur.
+        InstallKind::Tarball => vec![tarball],
+    }
+}
+
+/// Paket yöneticisini sorgular; yalnızca arka plan iş parçacığından çağrılır.
+#[cfg(target_os = "linux")]
+fn platform_asset_priorities() -> Vec<AssetMatcher> {
+    let appimage = std::env::var_os("APPIMAGE");
+    let kind = detect_install_kind(appimage.as_deref(), run_package_query);
+    linux_asset_priorities(kind, installed_package_tools())
 }
 
 #[cfg(windows)]
-fn platform_asset_priorities() -> Vec<Box<dyn Fn(&str) -> bool>> {
+fn platform_asset_priorities() -> Vec<AssetMatcher> {
     vec![
-        Box::new(|name| {
-            name.ends_with(".exe") && (name.contains("setup") || name.contains("installer"))
-        }),
-        Box::new(|name| name.ends_with(".exe")),
-        Box::new(|name| name.ends_with(".zip")),
+        |name| name.ends_with(".exe") && (name.contains("setup") || name.contains("installer")),
+        |name| name.ends_with(".exe"),
+        |name| name.ends_with(".zip"),
     ]
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn platform_asset_priorities() -> Vec<Box<dyn Fn(&str) -> bool>> {
+fn platform_asset_priorities() -> Vec<AssetMatcher> {
     Vec::new()
 }
 
@@ -2084,6 +2206,14 @@ mod updater_tests {
     use super::*;
     use serde_json::json;
 
+    /// Platformun öncelik listesi; Linux'ta paket yöneticisi sorgulanmaz.
+    fn test_priorities() -> Vec<AssetMatcher> {
+        #[cfg(target_os = "linux")]
+        return linux_asset_priorities(InstallKind::AppImage, PackageTools::default());
+        #[cfg(not(target_os = "linux"))]
+        platform_asset_priorities()
+    }
+
     #[test]
     fn selects_highest_priority_platform_asset_and_size() {
         let release = json!({
@@ -2096,7 +2226,7 @@ mod updater_tests {
             ]
         });
 
-        let selected = select_platform_installer_asset(&release);
+        let selected = select_installer_asset(&release, &test_priorities());
         #[cfg(target_os = "linux")]
         assert_eq!(
             selected,
@@ -2126,66 +2256,198 @@ mod updater_tests {
                 {"name": "checksums.txt", "browser_download_url": "https://example.test/checksums.txt", "size": 12}
             ]
         });
-        assert_eq!(select_platform_installer_asset(&release), None);
+        assert_eq!(select_installer_asset(&release, &test_priorities()), None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn selects_next_platform_priority_when_preferred_asset_is_absent() {
         let release = json!({
             "assets": [
-                {"name": "nocturne-linux-x86_64.tar.gz", "browser_download_url": "https://example.test/nocturne.tar.gz", "size": 20},
-                {"name": "nocturne-deezer_9.9.9_amd64.deb", "browser_download_url": "https://example.test/nocturne.deb", "size": 30},
                 {"name": "nocturne.exe", "browser_download_url": "https://example.test/nocturne.exe", "size": 40},
                 {"name": "nocturne.zip", "browser_download_url": "https://example.test/nocturne.zip", "size": 50}
             ]
         });
-
-        let selected = select_platform_installer_asset(&release);
-        #[cfg(target_os = "linux")]
         assert_eq!(
-            selected,
-            Some((
-                "https://example.test/nocturne.deb".to_string(),
-                "nocturne-deezer_9.9.9_amd64.deb".to_string(),
-                Some(30)
-            ))
-        );
-        #[cfg(windows)]
-        assert_eq!(
-            selected,
+            select_installer_asset(&release, &test_priorities()),
             Some((
                 "https://example.test/nocturne.exe".to_string(),
                 "nocturne.exe".to_string(),
                 Some(40)
             ))
         );
-        #[cfg(not(any(target_os = "linux", windows)))]
-        assert_eq!(selected, None);
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_assets_skip_legacy_package_names() {
-        let select = |names: &[&str]| {
-            let assets: Vec<_> = names
+    mod linux {
+        use super::*;
+        use std::ffi::OsStr;
+
+        const DEB: &str = "nocturne-deezer_9.9.9_amd64.deb";
+        const RPM: &str = "nocturne-deezer-9.9.9-1.x86_64.rpm";
+        const TAR: &str = "nocturne-linux-x86_64.tar.gz";
+        const APPIMAGE: &str = "Nocturne-9.9.9-x86_64.AppImage";
+        const LEGACY: [&str; 3] = [
+            "nocturne_0.2.2_amd64.deb",
+            "nocturne-0.2.2-1.x86_64.rpm",
+            "nocturne_0.2.2_x86_64.AppImage",
+        ];
+        const KINDS: [InstallKind; 4] = [
+            InstallKind::AppImage,
+            InstallKind::Deb,
+            InstallKind::Rpm,
+            InstallKind::Tarball,
+        ];
+        const NO_TOOLS: PackageTools = PackageTools {
+            dpkg: false,
+            rpm: false,
+        };
+        const BOTH_TOOLS: PackageTools = PackageTools {
+            dpkg: true,
+            rpm: true,
+        };
+        const RPM_ONLY: PackageTools = PackageTools {
+            dpkg: false,
+            rpm: true,
+        };
+
+        /// Eski adlar her zaman listenin başında durur.
+        fn select(kind: InstallKind, tools: PackageTools, names: &[&str]) -> Option<String> {
+            let assets: Vec<_> = LEGACY
                 .iter()
+                .chain(names)
                 .map(|name| json!({"name": name, "browser_download_url": "https://example.test/a"}))
                 .collect();
-            select_platform_installer_asset(&json!({ "assets": assets })).map(|(_, name, _)| name)
-        };
-        let legacy = ["nocturne_0.2.2_amd64.deb", "nocturne-0.2.2-1.x86_64.rpm"];
-        let deb = "nocturne-deezer_0.2.3_amd64.deb";
-        let tar = "nocturne-linux-x86_64.tar.gz";
-        let rpm = "nocturne-deezer-0.2.3-1.x86_64.rpm";
+            select_installer_asset(
+                &json!({ "assets": assets }),
+                &linux_asset_priorities(kind, tools),
+            )
+            .map(|(_, name, _)| name)
+        }
 
-        assert_eq!(select(&legacy), None);
-        for (current, expected) in [
-            (&[rpm, tar, deb][..], deb),
-            (&[rpm, tar][..], tar),
-            (&[rpm][..], rpm),
-        ] {
-            let names = [&legacy[..], current].concat();
-            assert_eq!(select(&names).as_deref(), Some(expected));
+        #[test]
+        fn each_install_kind_selects_its_own_asset() {
+            for (kind, expected) in KINDS.into_iter().zip([APPIMAGE, DEB, RPM, TAR]) {
+                // Sonuç dosya sırasına ve sistemdeki araçlara bağlı olmamalı.
+                for names in [[APPIMAGE, DEB, RPM, TAR], [TAR, RPM, DEB, APPIMAGE]] {
+                    for tools in [NO_TOOLS, BOTH_TOOLS, RPM_ONLY] {
+                        assert_eq!(
+                            select(kind, tools, &names).as_deref(),
+                            Some(expected),
+                            "{kind:?} {tools:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn missing_package_falls_back_to_the_tarball() {
+            let check = |kind, names: &[&str]| {
+                assert_eq!(
+                    select(kind, BOTH_TOOLS, names).as_deref(),
+                    Some(TAR),
+                    "{kind:?}"
+                );
+            };
+            check(InstallKind::Deb, &[RPM, TAR]);
+            check(InstallKind::Rpm, &[DEB, TAR]);
+        }
+
+        #[test]
+        fn missing_appimage_falls_back_by_available_tool_then_tarball() {
+            let all = [DEB, RPM, TAR];
+            for (tools, expected) in [(BOTH_TOOLS, DEB), (RPM_ONLY, RPM), (NO_TOOLS, TAR)] {
+                let selected = select(InstallKind::AppImage, tools, &all);
+                assert_eq!(selected.as_deref(), Some(expected), "{tools:?}");
+            }
+            let selected = select(InstallKind::AppImage, BOTH_TOOLS, &[TAR]);
+            assert_eq!(selected.as_deref(), Some(TAR));
+        }
+
+        #[test]
+        fn never_offers_another_format_when_there_is_no_safe_fallback() {
+            // Hiçbir uygun dosya yoksa sürüm sayfası açılır.
+            assert_eq!(select(InstallKind::Tarball, BOTH_TOOLS, &[DEB, RPM]), None);
+            assert_eq!(select(InstallKind::Deb, BOTH_TOOLS, &[RPM]), None);
+            assert_eq!(select(InstallKind::Rpm, BOTH_TOOLS, &[DEB]), None);
+        }
+
+        #[test]
+        fn legacy_package_names_are_never_selected() {
+            for kind in KINDS {
+                assert_eq!(select(kind, BOTH_TOOLS, &[]), None, "{kind:?}");
+            }
+        }
+
+        /// `installed`: (sorgu aracı, paket adı, başarılı sorgunun çıktısı).
+        fn detect(installed: &[(&str, &str, &str)]) -> InstallKind {
+            detect_install_kind(None, |program, args| {
+                let package = *args.last()?;
+                installed
+                    .iter()
+                    .find(|(tool, name, _)| *tool == program && *name == package)
+                    .map(|(_, _, output)| output.to_string())
+            })
+        }
+
+        const OURS: &str = "install ok installed\thttps://github.com/egehansimarikk/Nocturne";
+        const UNRELATED: &str = "install ok installed\thttps://jeffser.com/nocturne/";
+
+        #[test]
+        fn appimage_variable_wins_without_querying_package_managers() {
+            let kind = detect_install_kind(Some(OsStr::new("/tmp/Nocturne.AppImage")), |_, _| {
+                panic!("paket yöneticisi sorgulanmamalı")
+            });
+            assert_eq!(kind, InstallKind::AppImage);
+
+            // Boş değişken yok sayılır.
+            let kind = detect_install_kind(Some(OsStr::new("")), |_, _| None);
+            assert_eq!(kind, InstallKind::Tarball);
+        }
+
+        #[test]
+        fn detects_the_package_manager_that_has_nocturne() {
+            let rpm_url = "https://github.com/egehansimarikk/Nocturne";
+            assert_eq!(
+                detect(&[("dpkg-query", "nocturne-deezer", OURS)]),
+                InstallKind::Deb
+            );
+            assert_eq!(
+                detect(&[("dpkg-query", "nocturne", OURS)]),
+                InstallKind::Deb
+            );
+            assert_eq!(
+                detect(&[("rpm", "nocturne-deezer", rpm_url)]),
+                InstallKind::Rpm
+            );
+            assert_eq!(detect(&[("rpm", "nocturne", rpm_url)]), InstallKind::Rpm);
+            // İkisi de kayıtlıysa dpkg önceliklidir.
+            assert_eq!(
+                detect(&[
+                    ("rpm", "nocturne-deezer", rpm_url),
+                    ("dpkg-query", "nocturne-deezer", OURS),
+                ]),
+                InstallKind::Deb
+            );
+            assert_eq!(detect(&[]), InstallKind::Tarball);
+        }
+
+        #[test]
+        fn removed_or_unrelated_packages_do_not_count() {
+            let removed = "deinstall ok config-files\thttps://github.com/egehansimarikk/Nocturne";
+            assert_eq!(
+                detect(&[("dpkg-query", "nocturne-deezer", removed)]),
+                InstallKind::Tarball
+            );
+            assert_eq!(
+                detect(&[("dpkg-query", "nocturne", UNRELATED)]),
+                InstallKind::Tarball
+            );
+            assert_eq!(
+                detect(&[("rpm", "nocturne", "https://jeffser.com/nocturne/")]),
+                InstallKind::Tarball
+            );
         }
     }
 }
