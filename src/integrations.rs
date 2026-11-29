@@ -1948,9 +1948,10 @@ fn select_platform_installer_asset(
 fn platform_asset_priorities() -> Vec<Box<dyn Fn(&str) -> bool>> {
     vec![
         Box::new(|name| name.ends_with(".appimage")),
-        Box::new(|name| name.ends_with(".deb")),
-        Box::new(|name| name.ends_with(".tar.gz")),
-        Box::new(|name| name.contains("linux")),
+        // Paket adıyla eşleştir: eski "nocturne_*.deb" / "nocturne-*.rpm" adları seçilmemeli.
+        Box::new(|name| name.starts_with("nocturne-deezer_") && name.ends_with(".deb")),
+        Box::new(|name| name == "nocturne-linux-x86_64.tar.gz"),
+        Box::new(|name| name.starts_with("nocturne-deezer-") && name.ends_with(".rpm")),
     ]
 }
 
@@ -2088,7 +2089,7 @@ mod updater_tests {
         let release = json!({
             "assets": [
                 {"name": "Nocturne.zip", "browser_download_url": "https://example.test/nocturne.zip", "size": 20},
-                {"name": "Nocturne.deb", "browser_download_url": "https://example.test/nocturne.deb", "size": 30},
+                {"name": "nocturne-deezer_9.9.9_amd64.deb", "browser_download_url": "https://example.test/nocturne.deb", "size": 30},
                 {"name": "Nocturne-Setup.exe", "browser_download_url": "https://example.test/setup.exe", "size": 40},
                 {"name": "Nocturne.AppImage", "browser_download_url": "https://example.test/nocturne.AppImage", "size": 50},
                 {"name": "nocturne-linux.tar.gz", "browser_download_url": "https://example.test/nocturne.tar.gz", "size": 60}
@@ -2132,8 +2133,8 @@ mod updater_tests {
     fn selects_next_platform_priority_when_preferred_asset_is_absent() {
         let release = json!({
             "assets": [
-                {"name": "nocturne-linux.tar.gz", "browser_download_url": "https://example.test/nocturne.tar.gz", "size": 20},
-                {"name": "nocturne.deb", "browser_download_url": "https://example.test/nocturne.deb", "size": 30},
+                {"name": "nocturne-linux-x86_64.tar.gz", "browser_download_url": "https://example.test/nocturne.tar.gz", "size": 20},
+                {"name": "nocturne-deezer_9.9.9_amd64.deb", "browser_download_url": "https://example.test/nocturne.deb", "size": 30},
                 {"name": "nocturne.exe", "browser_download_url": "https://example.test/nocturne.exe", "size": 40},
                 {"name": "nocturne.zip", "browser_download_url": "https://example.test/nocturne.zip", "size": 50}
             ]
@@ -2145,7 +2146,7 @@ mod updater_tests {
             selected,
             Some((
                 "https://example.test/nocturne.deb".to_string(),
-                "nocturne.deb".to_string(),
+                "nocturne-deezer_9.9.9_amd64.deb".to_string(),
                 Some(30)
             ))
         );
@@ -2160,5 +2161,31 @@ mod updater_tests {
         );
         #[cfg(not(any(target_os = "linux", windows)))]
         assert_eq!(selected, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_assets_skip_legacy_package_names() {
+        let select = |names: &[&str]| {
+            let assets: Vec<_> = names
+                .iter()
+                .map(|name| json!({"name": name, "browser_download_url": "https://example.test/a"}))
+                .collect();
+            select_platform_installer_asset(&json!({ "assets": assets })).map(|(_, name, _)| name)
+        };
+        let legacy = ["nocturne_0.2.2_amd64.deb", "nocturne-0.2.2-1.x86_64.rpm"];
+        let deb = "nocturne-deezer_0.2.3_amd64.deb";
+        let tar = "nocturne-linux-x86_64.tar.gz";
+        let rpm = "nocturne-deezer-0.2.3-1.x86_64.rpm";
+
+        assert_eq!(select(&legacy), None);
+        for (current, expected) in [
+            (&[rpm, tar, deb][..], deb),
+            (&[rpm, tar][..], tar),
+            (&[rpm][..], rpm),
+        ] {
+            let names = [&legacy[..], current].concat();
+            assert_eq!(select(&names).as_deref(), Some(expected));
+        }
     }
 }

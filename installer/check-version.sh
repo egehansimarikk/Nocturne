@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sürüm kaynaklarının (nocturne.iss, Cargo.toml, Cargo.lock) beklenen sürümle
-# eşleştiğini doğrular. Kullanım: installer/check-version.sh 0.2.2
+# eşleştiğini doğrular. Kullanım: installer/check-version.sh 0.2.3
 set -euo pipefail
 
 EXPECTED="${1:?kullanım: check-version.sh <sürüm>}"
