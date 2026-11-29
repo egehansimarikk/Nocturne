@@ -1,9 +1,11 @@
-use crate::audio_engine::{AudioEngine, OutputShareMode};
+use crate::audio_engine::{AudioEngine, OutputShareMode, StreamSource};
+use crate::gapless::{Action, Playback, Prebuffer};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -94,6 +96,11 @@ pub enum EngineEvent {
     Spectrum([f32; 16]),
     TrackEnded,
     PreviousTrack,
+    /// Ses, önceden hazırlanan sıradaki parçaya kesintisiz geçti.
+    TrackAdvanced {
+        track_id: u64,
+        play_sequence: u64,
+    },
     Playlists(Vec<UserPlaylist>),
     UserId(u64),
     LoginWindowClosed,
@@ -132,9 +139,41 @@ pub(crate) enum StreamResolution {
         track_id: u64,
         message: String,
     },
+    /// Kesintisiz geçiş için önceden çözümlenen akış.
+    Prefetched {
+        token: u64,
+        payload: ResolvedStreamPayload,
+    },
+    /// Ön çözümleme başarısız; kullanıcıya hata gösterilmez.
+    PrefetchFailed {
+        token: u64,
+        message: String,
+    },
 }
 
 impl StreamResolution {
+    /// `prefetch_stream` ve `prefetch_error` iletilerini ayrıştırır.
+    pub(crate) fn prefetch_from_message(payload: &serde_json::Value) -> Self {
+        let token = payload
+            .get("token")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if payload.get("type").and_then(serde_json::Value::as_str) == Some("prefetch_stream") {
+            return Self::Prefetched {
+                token,
+                payload: ResolvedStreamPayload::from_message(payload),
+            };
+        }
+        Self::PrefetchFailed {
+            token,
+            message: payload
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        }
+    }
+
     pub(crate) fn failure_from_message(payload: &serde_json::Value) -> Self {
         Self::Failed {
             track_id: payload
@@ -409,6 +448,27 @@ fn playback_error_event(track_id: u64, message: String) -> EngineEvent {
 }
 
 impl ResolvedStreamPayload {
+    fn into_stream_and_metadata(self) -> (StreamSource, TrackMetadataCache) {
+        (
+            StreamSource {
+                track_id: self.track_id,
+                stream_track_id: self.stream_track_id,
+                url: self.stream_url,
+                format_hint: self.format,
+                used_fallback: self.used_fallback,
+                duration_sec: self.duration_sec,
+            },
+            TrackMetadataCache {
+                track_id: self.track_id,
+                title: self.title,
+                artist: self.artist,
+                artwork: self.artwork,
+                duration_sec: self.duration_sec,
+                pending_switch: false,
+            },
+        )
+    }
+
     /// Web köprüsünün `play_stream` iletisini ayrıştırır.
     pub(crate) fn from_message(payload: &serde_json::Value) -> Self {
         let text = |key: &str, fallback: &str| {
@@ -478,6 +538,10 @@ pub(crate) enum BridgeCommand {
     },
     DeletePlaylist(u64),
     SetLoginVisible(bool),
+    /// Parça kendiliğinden bitince çalınacak parça (kesintisiz geçiş adayı).
+    SetNextTrack(Option<u64>),
+    /// Arayüzün son oynat/durdur isteğinin sıra numarası.
+    UiPlaySequence(u64),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -773,15 +837,36 @@ fn build_bootstrap_script(
   }}
   // get_url tanılaması sonu
 
-  async function resolveAndStreamTrack(trackId) {{
+  // ön çözümleme eşlemesi
+  function asPrefetch(payload, token) {{
+    if (payload.type === 'play_stream') return {{ ...payload, type: 'prefetch_stream', token }};
+    if (payload.type === 'playback_error') return {{ ...payload, type: 'prefetch_error', token }};
+    return payload.type === 'playback_diagnostic' ? payload : null;
+  }}
+  // ön çözümleme eşlemesi sonu
+
+  async function resolveAndStreamTrack(trackId, prefetchToken = 0) {{
     const id = Number(trackId);
+    // Ön çözümleme çalan parçanın isteğine karışmaz: kendi belirteciyle eskir ve
+    // sonucunu ayrı ileti türleriyle bildirir.
+    const post = payload => {{
+      const message = prefetchToken ? asPrefetch(payload, prefetchToken) : payload;
+      if (message) postHost(message);
+    }};
+    const superseded = () => prefetchToken
+      ? window.__nocturneCfg.prefetchToken !== prefetchToken
+      : window.__nocturneCfg.targetTrackId !== id;
     if (!Number.isSafeInteger(id) || id <= 0) {{
-      postHost({{ type: 'playback_error', track_id: id, message: 'Geçersiz Deezer parça kimliği.' }});
+      post({{ type: 'playback_error', track_id: id, message: 'Geçersiz Deezer parça kimliği.' }});
       return;
     }}
 
-    window.__nocturneCfg.targetTrackId = id;
-    postHost({{
+    if (prefetchToken) {{
+      window.__nocturneCfg.prefetchToken = prefetchToken;
+    }} else {{
+      window.__nocturneCfg.targetTrackId = id;
+    }}
+    post({{
       type: 'playback_diagnostic',
       stage: 'play_requested',
       player_available: true
@@ -791,17 +876,17 @@ fn build_bootstrap_script(
       if (!window.__nocturneCfg.apiToken || !window.__nocturneCfg.licenseToken) {{
         await refreshSessionTokens();
       }}
-      if (window.__nocturneCfg.targetTrackId !== id) return;
+      if (superseded()) return;
 
       const songResp = await gwCall('song.getListData', {{ sng_ids: [id] }});
-      if (window.__nocturneCfg.targetTrackId !== id) return;
+      if (superseded()) return;
 
       const rawSong = songResp?.results?.data?.[0];
       const song = rawSong?.FALLBACK?.TRACK_TOKEN ? rawSong.FALLBACK : rawSong;
       const streamTrackId = Number(song?.SNG_ID || id);
       const trackToken = String(song?.TRACK_TOKEN || '');
       if (!song || !trackToken) {{
-        postHost({{
+        post({{
           type: 'playback_error',
           track_id: id,
           message: 'Deezer parça belirteci (TRACK_TOKEN) alınamadı; oturumu kontrol edin.'
@@ -824,7 +909,7 @@ fn build_bootstrap_script(
       }}
 
       const formats = desiredFormatsForQuality(window.__nocturneCfg.quality);
-      postHost({{
+      post({{
         type: 'playback_diagnostic',
         stage: 'get_url_request',
         track_id: id,
@@ -844,13 +929,13 @@ fn build_bootstrap_script(
         }})
       }});
 
-      if (window.__nocturneCfg.targetTrackId !== id) return;
+      if (superseded()) return;
 
       let mediaData;
       try {{
         mediaData = await mediaResp.json();
       }} catch (err) {{
-        postHost({{
+        post({{
           type: 'playback_diagnostic',
           stage: 'get_url_response',
           track_id: id,
@@ -866,7 +951,7 @@ fn build_bootstrap_script(
       const actualFormat = String(chosen?.format || '');
       const cipher = String(typeof chosen?.cipher === 'object' ? (chosen?.cipher?.type || 'BF_CBC_STRIPE') : (chosen?.cipher || 'BF_CBC_STRIPE'));
 
-      postHost({{
+      post({{
         type: 'playback_diagnostic',
         stage: 'get_url_response',
         track_id: id,
@@ -878,7 +963,7 @@ fn build_bootstrap_script(
 
       if (!mediaResp.ok || !streamUrl) {{
         const apiErr = entries[0]?.errors?.[0]?.message || 'Deezer akış URL adresi döndürmedi.';
-        postHost({{
+        post({{
           type: 'playback_error',
           track_id: id,
           message: `Deezer akış hatası: ${{apiErr}}`
@@ -887,7 +972,7 @@ fn build_bootstrap_script(
       }}
 
       if (!['FLAC', 'MP3_320', 'MP3_128'].includes(actualFormat)) {{
-        postHost({{
+        post({{
           type: 'playback_error',
           track_id: id,
           message: `Desteklenmeyen Deezer akış biçimi: ${{actualFormat || 'bilinmiyor'}}`
@@ -895,13 +980,13 @@ fn build_bootstrap_script(
         return;
       }}
 
-      postHost({{
+      post({{
         type: 'quality_applied',
         quality: window.__nocturneCfg.quality,
         actual_format: actualFormat
       }});
 
-      postHost({{
+      post({{
         type: 'play_stream',
         track_id: id,
         stream_track_id: streamTrackId,
@@ -915,7 +1000,7 @@ fn build_bootstrap_script(
         cipher
       }});
     }} catch (err) {{
-      postHost({{
+      post({{
         type: 'playback_error',
         track_id: id,
         message: 'Deezer FLAC akışı çözümlenemedi: ' + String(err?.message || err)
@@ -980,6 +1065,11 @@ fn build_bootstrap_script(
     if (!data || !data.type) return;
     if (data.type === 'play_track') {{
       resolveAndStreamTrack(data.id);
+    }} else if (data.type === 'prefetch_track') {{
+      resolveAndStreamTrack(data.id, Number(data.token));
+    }} else if (data.type === 'track_advanced') {{
+      // Ses sıradakine geçti: kalite değişimi artık bu parçayı yeniden çözmeli.
+      window.__nocturneCfg.targetTrackId = Number(data.id);
     }} else if (data.type === 'set_quality') {{
       const changed = window.__nocturneCfg.quality !== String(data.quality || 'HIFI');
       window.__nocturneCfg.quality = String(data.quality || 'HIFI');
@@ -1160,6 +1250,10 @@ pub struct DeezerEngine {
     cmd_tx: Sender<BridgeCommand>,
     login_visible: Arc<Mutex<bool>>,
     native_audio: Arc<AudioEngine>,
+    /// Oynat/durdur istekleri sayacı; eskimiş geçiş olaylarını ayırt eder.
+    play_sequence: AtomicU64,
+    /// Köprüye en son bildirilen aday (`None` = henüz bildirilmedi).
+    sent_next_track: Mutex<Option<Option<u64>>>,
 }
 
 impl DeezerEngine {
@@ -1235,6 +1329,7 @@ impl DeezerEngine {
                 auth_window_tx,
                 login_visible_clone,
                 native_audio_for_worker,
+                quality,
             );
         });
 
@@ -1243,6 +1338,8 @@ impl DeezerEngine {
             cmd_tx,
             login_visible,
             native_audio,
+            play_sequence: AtomicU64::new(0),
+            sent_next_track: Mutex::new(None),
         }
     }
 
@@ -1256,11 +1353,15 @@ impl DeezerEngine {
         auth_window_tx: Sender<bool>,
         login_visible: Arc<Mutex<bool>>,
         native_audio: Arc<AudioEngine>,
+        initial_quality: AudioQuality,
     ) {
         let mut mpris = crate::mpris_linux::MprisHandle::start(cmd_tx_for_mpris);
         let mut session = load_persisted_session();
         let mut meta_cache = TrackMetadataCache::default();
         let mut resolving = ResolveTracker::default();
+        let mut prebuffer = Prebuffer::<TrackMetadataCache>::default();
+        let mut stream_quality = initial_quality;
+        let mut ui_play_sequence = 0u64;
 
         if let Some(uid) = session.user_id {
             let _ = evt_tx.send(EngineEvent::UserId(uid));
@@ -1285,6 +1386,7 @@ impl DeezerEngine {
                         } else if raw_cmd == "play" {
                             native_audio.set_paused(false);
                         } else if raw_cmd == "stop" {
+                            prebuffer.reset();
                             if resolving.abandon().is_some() {
                                 meta_cache.pending_switch = false;
                             }
@@ -1307,6 +1409,8 @@ impl DeezerEngine {
                         }
                     }
                     BridgeCommand::PlayTrackId(track_id) => {
+                        // `begin_load` motordaki hazırlığı da atar.
+                        prebuffer.clear();
                         meta_cache.track_id = track_id;
                         meta_cache.pending_switch = true;
                         resolving.begin(track_id, std::time::Instant::now());
@@ -1327,8 +1431,22 @@ impl DeezerEngine {
                         native_audio.set_eq(enabled, bands, preamp_db);
                         let _ = evt_tx.send(EngineEvent::EqApplied(enabled));
                     }
-                    BridgeCommand::SetAudioQuality { .. }
-                    | BridgeCommand::AddTrackToFavorites(_)
+                    BridgeCommand::SetAudioQuality { quality, .. } => {
+                        // Eski kalitede hazırlanan parça atılır.
+                        if quality != stream_quality {
+                            stream_quality = quality;
+                            if prebuffer.reset() {
+                                native_audio.cancel_next();
+                            }
+                        }
+                    }
+                    BridgeCommand::SetNextTrack(next) => {
+                        if prebuffer.set_next(next) {
+                            native_audio.cancel_next();
+                        }
+                    }
+                    BridgeCommand::UiPlaySequence(sequence) => ui_play_sequence = sequence,
+                    BridgeCommand::AddTrackToFavorites(_)
                     | BridgeCommand::RemoveTrackFromFavorites(_)
                     | BridgeCommand::AddTrackToPlaylist { .. }
                     | BridgeCommand::RemoveTrackFromPlaylist { .. } => {}
@@ -1393,34 +1511,51 @@ impl DeezerEngine {
                         let _ = evt_tx.send(playback_error_event(failed_id, message));
                         continue;
                     }
+                    StreamResolution::Prefetched { token, payload } => {
+                        // İptal edilmiş isteğin geç yanıtı yok sayılır.
+                        if prebuffer.resolved(token) != Some(payload.track_id) {
+                            continue;
+                        }
+                        let track_id = payload.track_id;
+                        let (stream, meta) = payload.into_stream_and_metadata();
+                        if native_audio.stage_next(stream) {
+                            prebuffer.staged(track_id, meta);
+                        } else {
+                            prebuffer.failed(token);
+                        }
+                        continue;
+                    }
+                    StreamResolution::PrefetchFailed { token, message } => {
+                        if prebuffer.failed(token) {
+                            eprintln!("[Nocturne Linux] Sıradaki parça çözümlenemedi: {message}");
+                        }
+                        continue;
+                    }
                 };
                 // Kullanıcı bu arada başka parça istediyse ya da vazgeçildiyse geç
                 // gelen yanıt yok sayılır.
                 if !resolving.accept_stream(resolved.track_id) {
                     continue;
                 }
-                meta_cache = TrackMetadataCache {
-                    track_id: resolved.track_id,
-                    title: resolved.title,
-                    artist: resolved.artist,
-                    artwork: resolved.artwork,
-                    duration_sec: resolved.duration_sec,
-                    pending_switch: false,
-                };
+                // Aynı parça yeni kaliteyle baştan yüklenebilir; hazırlık geçersiz.
+                prebuffer.reset();
+                let track_id = resolved.track_id;
+                let (stream, meta) = resolved.into_stream_and_metadata();
+                meta_cache = meta;
 
                 if let Err(err) = native_audio.play_encrypted_stream(
-                    resolved.track_id,
-                    resolved.stream_track_id,
-                    resolved.stream_url,
-                    resolved.format,
-                    resolved.used_fallback,
-                    resolved.duration_sec,
+                    track_id,
+                    stream.stream_track_id,
+                    stream.url,
+                    stream.format_hint,
+                    stream.used_fallback,
+                    stream.duration_sec,
                 ) {
                     let _ = evt_tx.send(EngineEvent::ActionResult {
                         success: false,
                         message: err,
                         kind: "playback_error".to_string(),
-                        track_id: resolved.track_id,
+                        track_id,
                         playlist_id: 0,
                     });
                 }
@@ -1434,9 +1569,50 @@ impl DeezerEngine {
                 ));
             }
 
-            if last_state_emit.elapsed() >= Duration::from_millis(120) {
+            // Geçiş ve durum aynı anda okunur: yeni parça kimliği eski başlıkla
+            // eşleşmez.
+            let poll = native_audio.poll_playback();
+            let advanced = poll.transition.map(|transition| transition.to_track_id);
+            if let Some(track_id) = advanced {
+                meta_cache = prebuffer
+                    .advance(track_id)
+                    .unwrap_or_else(|| TrackMetadataCache {
+                        track_id,
+                        ..Default::default()
+                    });
+                let _ = webview_tx.send(
+                    serde_json::json!({ "type": "track_advanced", "id": track_id }).to_string(),
+                );
+                native_audio.refresh_source_badge();
+                // Durumdan önce gönderilir ki arayüz yeni parçayı tanısın.
+                let _ = evt_tx.send(EngineEvent::TrackAdvanced {
+                    track_id,
+                    play_sequence: ui_play_sequence,
+                });
+            }
+
+            let playback = Playback {
+                track_id: poll.snapshot.track_id,
+                position: poll.snapshot.position_secs,
+                duration: poll.snapshot.duration_secs,
+                ready: poll.ready_for_next,
+            };
+            match prebuffer.tick(std::time::Instant::now(), playback, poll.staged_track_id) {
+                Action::None => {}
+                Action::Resolve { track_id, token } => {
+                    let _ = webview_tx.send(
+                        serde_json::json!({
+                            "type": "prefetch_track", "id": track_id, "token": token,
+                        })
+                        .to_string(),
+                    );
+                }
+                Action::Discard => native_audio.cancel_next(),
+            }
+
+            if advanced.is_some() || last_state_emit.elapsed() >= Duration::from_millis(120) {
                 last_state_emit = std::time::Instant::now();
-                let snap = native_audio.get_playback_snapshot();
+                let snap = poll.snapshot;
                 let active_id = if snap.track_id > 0 {
                     snap.track_id
                 } else {
@@ -1517,6 +1693,8 @@ impl DeezerEngine {
             | BridgeCommand::SeekTo(_)
             | BridgeCommand::SetVolume(_)
             | BridgeCommand::SetEq { .. }
+            | BridgeCommand::SetNextTrack(_)
+            | BridgeCommand::UiPlaySequence(_)
             | BridgeCommand::SetLoginVisible(_) => return None,
         };
         Some(payload.to_string())
@@ -1537,12 +1715,45 @@ impl DeezerEngine {
     pub fn pump(&self) {}
 
     pub fn send_command(&self, cmd: &str) {
+        if cmd == "stop" {
+            self.begin_play_request();
+        }
         let _ = self
             .cmd_tx
             .send(BridgeCommand::SendCommand(cmd.to_string()));
     }
 
+    fn begin_play_request(&self) {
+        let sequence = self.play_sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        self.forget_next_track();
+        let _ = self.cmd_tx.send(BridgeCommand::UiPlaySequence(sequence));
+    }
+
+    /// Bir geçiş olayı hâlâ arayüzün son isteğine mi ait.
+    pub fn is_current_play_sequence(&self, sequence: u64) -> bool {
+        self.play_sequence.load(Ordering::SeqCst) == sequence
+    }
+
+    /// Sıradaki adayı bildirir; yalnızca değiştiğinde köprüye gider.
+    pub fn set_next_track(&self, next: Option<u64>) {
+        let Ok(mut sent) = self.sent_next_track.lock() else {
+            return;
+        };
+        if *sent != Some(next) {
+            *sent = Some(next);
+            let _ = self.cmd_tx.send(BridgeCommand::SetNextTrack(next));
+        }
+    }
+
+    /// Köprü adayı unuttu; sıradaki bildirim aynı olsa da gönderilsin.
+    pub fn forget_next_track(&self) {
+        if let Ok(mut sent) = self.sent_next_track.lock() {
+            *sent = None;
+        }
+    }
+
     pub fn play_track_id(&self, track_id: u64) {
+        self.begin_play_request();
         let _ = self.cmd_tx.send(BridgeCommand::PlayTrackId(track_id));
     }
 
@@ -1960,6 +2171,39 @@ mod tests {
         assert!(script.contains("track_id: id,"));
         assert!(script.contains("stream_track_id: streamTrackId,"));
         assert!(script.contains("used_fallback: song !== rawSong,"));
+    }
+
+    #[test]
+    fn prefetch_results_use_their_own_messages_and_never_report_errors() {
+        use java_script_core::ValueExt;
+        let script =
+            build_bootstrap_script(true, [0.0; 10], 0.0, true, 0.75, AudioQuality::HiFi, false);
+        let start = script.find("function asPrefetch").unwrap();
+        let end = script.find("// ön çözümleme eşlemesi sonu").unwrap();
+        let context = Context::new();
+        let output = context
+            .evaluate(&format!(
+                "{}\nJSON.stringify(['play_stream','playback_error','quality_applied']\
+                 .map(type => asPrefetch({{ type, track_id: 5, message: 'yok' }}, 7)))",
+                &script[start..end]
+            ))
+            .expect("değer");
+        assert!(context.exception().is_none(), "{:?}", context.exception());
+        let mapped: Vec<serde_json::Value> = serde_json::from_str(&output.to_str()).unwrap();
+
+        assert!(matches!(
+            StreamResolution::prefetch_from_message(&mapped[0]),
+            StreamResolution::Prefetched { token: 7, ref payload } if payload.track_id == 5
+        ));
+        assert!(matches!(
+            StreamResolution::prefetch_from_message(&mapped[1]),
+            StreamResolution::PrefetchFailed { token: 7, ref message } if message == "yok"
+        ));
+        // Çalan parçanın kalite bildirimi ön çözümlemeden etkilenmez.
+        assert!(mapped[2].is_null());
+        // Ön çözümleme çalan parçanın hedefini değiştirmez.
+        assert!(script.contains("resolveAndStreamTrack(data.id, Number(data.token));"));
+        assert!(script.contains("window.__nocturneCfg.prefetchToken !== prefetchToken"));
     }
 
     #[test]
