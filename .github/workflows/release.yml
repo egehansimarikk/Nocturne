@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Sürüm Numarası (örn: 0.2.2)'
+        description: 'Sürüm Numarası (örn: 0.2.3)'
         required: true
-        default: '0.2.2'
+        default: '0.2.3'
 
 permissions:
   contents: read
@@ -22,7 +22,7 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Extract Version
         id: ver
@@ -65,7 +65,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -119,7 +119,7 @@ jobs:
           Write-Host "Kurulum sürümü doğrulandı: $actual"
 
       - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows
           path: dist/Nocturne-Setup-v${{ env.VERSION }}-win64.exe
@@ -138,7 +138,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install system dependencies
         shell: bash
@@ -176,7 +176,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get install -y --no-install-recommends "./dist/nocturne_${VERSION}_amd64.deb"
+          sudo apt-get install -y --no-install-recommends "./dist/nocturne-deezer_${VERSION}_amd64.deb"
           libs="$(ldd /usr/bin/nocturne)"
           if grep -F 'not found' <<< "$libs"; then
             echo "::error::Eksik paylaşımlı kitaplık var"
@@ -184,13 +184,13 @@ jobs:
           fi
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux
           path: |
             dist/nocturne-linux-x86_64.tar.gz
-            dist/nocturne_${{ env.VERSION }}_amd64.deb
-            dist/nocturne-${{ env.VERSION }}-1.x86_64.rpm
+            dist/nocturne-deezer_${{ env.VERSION }}_amd64.deb
+            dist/nocturne-deezer-${{ env.VERSION }}-1.x86_64.rpm
           if-no-files-found: error
 
   # Release yalnızca iki platform da başarıyla derlenirse yayınlanır.
@@ -203,7 +203,7 @@ jobs:
 
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -219,19 +219,18 @@ jobs:
           files: |
             dist/Nocturne-Setup-v${{ needs.validate.outputs.version }}-win64.exe
             dist/nocturne-linux-x86_64.tar.gz
-            dist/nocturne_${{ needs.validate.outputs.version }}_amd64.deb
-            dist/nocturne-${{ needs.validate.outputs.version }}-1.x86_64.rpm
+            dist/nocturne-deezer_${{ needs.validate.outputs.version }}_amd64.deb
+            dist/nocturne-deezer-${{ needs.validate.outputs.version }}-1.x86_64.rpm
           draft: false
           prerelease: false
           body: |
             ## Nocturne v${{ needs.validate.outputs.version }}
 
             ### 🇬🇧 English — What's New
-            - **Redesigned Interface:** Material-style panels, controls and per-theme color palettes, with better behaviour in narrow windows.
-            - **Draggable Seek Bar:** Preview the position while dragging and seek on release.
-            - **Linux Audio:** Cleaner output device list, plus improved resampling, sample-rate switching, error handling and output reporting.
-            - **Translations:** Filled in missing strings in settings and dialogs.
-            - **Linux Packages:** `.deb`, `.rpm` and `.tar.gz` downloads.
+            - **Renamed Linux packages:** The `.deb` and `.rpm` packages are now called `nocturne-deezer`, so your package manager no longer confuses them with the unrelated `nocturne` package in Debian-based repositories. The app and the `nocturne` command keep their names.
+            - **Update checker:** On Linux, only `nocturne-deezer` packages and the `nocturne-linux-x86_64.tar.gz` archive are offered for download.
+            - **Upgrading from the `.deb` or `.rpm` of v0.2.2 or earlier:** Remove the old package once before installing: `sudo apt remove nocturne` or `sudo dnf remove nocturne`. Your settings and cache are kept.
+            - **Note:** The unrelated `nocturne` package also installs `/usr/bin/nocturne`, so it cannot be installed at the same time as `nocturne-deezer`.
 
             #### Installation (Windows)
             1. Download **`Nocturne-Setup-v${{ needs.validate.outputs.version }}-win64.exe`** from the **Assets** section below.
@@ -239,18 +238,17 @@ jobs:
             3. Launch Nocturne and click **Deezer Session** in the top bar to sign in.
 
             #### Installation (Linux, x86_64, glibc 2.39 or newer)
-            - **Debian / Ubuntu:** `sudo apt install ./nocturne_${{ needs.validate.outputs.version }}_amd64.deb`
-            - **Fedora:** `sudo dnf install ./nocturne-${{ needs.validate.outputs.version }}-1.x86_64.rpm`
+            - **Debian / Ubuntu:** `sudo apt install ./nocturne-deezer_${{ needs.validate.outputs.version }}_amd64.deb`
+            - **Fedora:** `sudo dnf install ./nocturne-deezer-${{ needs.validate.outputs.version }}-1.x86_64.rpm`
             - **Other distributions:** extract `nocturne-linux-x86_64.tar.gz` and run `./install.sh`. GTK 3, WebKitGTK 4.1 and the GStreamer plugins must already be installed.
 
             ---
 
             ### 🇹🇷 Türkçe — Yenilikler
-            - **Yenilenen Arayüz:** Material tarzı paneller, kontroller ve temaya özel renk paletleri; dar pencerelerde daha iyi yerleşim.
-            - **Sürüklenebilir İlerleme Çubuğu:** Sürüklerken konum önizlemesi, bırakınca o saniyeye atlama.
-            - **Linux Ses:** Sadeleştirilmiş çıkış aygıtı listesi; yeniden örnekleme, örnekleme hızı değişimi, hata yönetimi ve çıkış bilgisi iyileştirmeleri.
-            - **Çeviriler:** Ayarlar ve pencerelerdeki eksik metinler tamamlandı.
-            - **Linux Paketleri:** `.deb`, `.rpm` ve `.tar.gz` indirmeleri.
+            - **Linux paket adı değişti:** `.deb` ve `.rpm` paketlerinin adı artık `nocturne-deezer`; böylece paket yöneticiniz bunları Debian tabanlı depolardaki ilgisiz `nocturne` paketiyle karıştırmaz. Uygulamanın ve `nocturne` komutunun adı aynı kalır.
+            - **Güncelleme denetleyicisi:** Linux'ta indirme için yalnızca `nocturne-deezer` paketleri ve `nocturne-linux-x86_64.tar.gz` arşivi seçilir.
+            - **v0.2.2 veya daha eski `.deb` / `.rpm` paketinden geçiş:** Kurmadan önce eski paketi bir kez kaldırın: `sudo apt remove nocturne` veya `sudo dnf remove nocturne`. Ayarlarınız ve önbelleğiniz korunur.
+            - **Not:** İlgisiz `nocturne` paketi de `/usr/bin/nocturne` dosyasını kurduğu için `nocturne-deezer` ile aynı anda kurulu olamaz.
 
             #### Kurulum (Windows)
             1. Aşağıdaki **Assets** bölümünden **`Nocturne-Setup-v${{ needs.validate.outputs.version }}-win64.exe`** kurulum dosyasını indirin.
@@ -258,8 +256,8 @@ jobs:
             3. Uygulamayı başlatıp sağ üstteki **Deezer Oturumu** butonundan hesabınıza giriş yapın.
 
             #### Kurulum (Linux, x86_64, glibc 2.39 veya üzeri)
-            - **Debian / Ubuntu:** `sudo apt install ./nocturne_${{ needs.validate.outputs.version }}_amd64.deb`
-            - **Fedora:** `sudo dnf install ./nocturne-${{ needs.validate.outputs.version }}-1.x86_64.rpm`
+            - **Debian / Ubuntu:** `sudo apt install ./nocturne-deezer_${{ needs.validate.outputs.version }}_amd64.deb`
+            - **Fedora:** `sudo dnf install ./nocturne-deezer-${{ needs.validate.outputs.version }}-1.x86_64.rpm`
             - **Diğer dağıtımlar:** `nocturne-linux-x86_64.tar.gz` arşivini açıp `./install.sh` çalıştırın. GTK 3, WebKitGTK 4.1 ve GStreamer eklentileri kurulu olmalıdır.
 
             ---

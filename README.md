@@ -2,7 +2,7 @@
 
 **Native, GPU-Accelerated Deezer Desktop Client for Windows & Linux, built with Rust & GPUI.**
 
-**Version `0.2.2`** • [Releases](https://github.com/egehansimarikk/nocturne/releases)
+**Version `0.2.3`** • [Releases](https://github.com/egehansimarikk/nocturne/releases)
 
 [🇬🇧 English](#-english) • [🇹🇷 Türkçe](#-türkçe)
 
@@ -14,14 +14,10 @@ Nocturne is a Deezer desktop client written from the ground up in Rust. It combi
 
 > **⚠️ Proprietary Source-Available Software:** This project is **NOT** open-source. You are permitted to clone and build the source code locally on your own personal computer for private, non-commercial use only. Redistribution of the source code or compiled binaries (executables, installers, packages or archives) is strictly prohibited. See [LICENSE.md](LICENSE.md) for full terms.
 
-### 🆕 What's New in v0.2.2
+### 🆕 What's New in v0.2.3
 
-* **Redesigned interface:** Material-style floating panels and a shared set of controls, with tonal color palettes for all five themes.
-* **Better narrow-window behavior:** The top bar and page actions become more compact, Home grids drop to two columns, long headers are truncated, and Settings and dialogs resize to fit.
-* **Draggable seek bar:** The time preview follows your pointer while you drag; playback seeks when you release.
-* **Linux audio:** A cleaner output device list, improved resampling and sample-rate switching, better device error handling, and clearer reporting of the active output device and format.
-* **Translations:** Many previously untranslated settings and dialog strings are now translated.
-* **Linux packages:** `.deb`, `.rpm` and `.tar.gz`, in addition to the Windows installer.
+* **Renamed Linux packages:** The `.deb` and `.rpm` packages are now called `nocturne-deezer`, so your package manager no longer confuses them with the unrelated `nocturne` package in Debian-based repositories. The app and the `nocturne` command keep their names.
+* **Update checker:** On Linux, only `nocturne-deezer` packages and the `nocturne-linux-x86_64.tar.gz` archive are offered for download.
 
 ### ✨ Key Features
 
@@ -58,7 +54,7 @@ Official builds are published only on [GitHub Releases](https://github.com/egeha
 
 #### Windows 10 / 11 (64-bit)
 
-1. Download **`Nocturne-Setup-v0.2.2-win64.exe`**.
+1. Download **`Nocturne-Setup-v0.2.3-win64.exe`**.
 2. Run the setup wizard to install or update Nocturne.
 
 The **Microsoft Edge WebView2 Runtime** is required (pre-installed on Windows 11).
@@ -67,16 +63,20 @@ The **Microsoft Edge WebView2 Runtime** is required (pre-installed on Windows 11
 
 For example, Ubuntu 24.04 meets this requirement; Ubuntu 22.04 and Debian 12 do not. Check your version with `ldd --version`. Run the commands below in the folder containing the download.
 
+> **Upgrading from v0.2.2 or earlier:** The `.deb` and `.rpm` packages used to be called `nocturne`. If you installed one of them, remove it once before installing the new package (`sudo apt remove nocturne` or `sudo dnf remove nocturne`); otherwise the installation fails because both contain `/usr/bin/nocturne`. Your settings and cache are kept.
+>
+> The unrelated `nocturne` package in Debian-based repositories also installs `/usr/bin/nocturne`, so it cannot be installed at the same time as `nocturne-deezer`. Before removing `nocturne`, check which one is installed with `dpkg -s nocturne` (Debian-based) or `rpm -qi nocturne` (Fedora); our package lists `egehansimarikk` as maintainer or packager.
+
 **Debian / Ubuntu (`.deb`)**
 
 ```bash
-sudo apt install ./nocturne_0.2.2_amd64.deb
+sudo apt install ./nocturne-deezer_0.2.3_amd64.deb
 ```
 
 **Fedora (`.rpm`)**
 
 ```bash
-sudo dnf install ./nocturne-0.2.2-1.x86_64.rpm
+sudo dnf install ./nocturne-deezer-0.2.3-1.x86_64.rpm
 ```
 
 **Other distributions (`.tar.gz`)**
@@ -96,7 +96,7 @@ A per-user install places the binary in `~/.local/bin`; make sure that directory
 
 > **Updating on Linux:** The in-app updater prefers the `.deb` file on every distribution. If you installed from the `.rpm` or `.tar.gz`, download the matching file from GitHub Releases instead.
 
-**Uninstall:** `sudo apt remove nocturne`, `sudo dnf remove nocturne`, or `./uninstall.sh` from the extracted archive. Your settings and cache in `~/.local/share/Nocturne` are not removed.
+**Uninstall:** `sudo apt remove nocturne-deezer`, `sudo dnf remove nocturne-deezer`, or `./uninstall.sh` from the extracted archive. Your settings and cache in `~/.local/share/Nocturne` are not removed.
 
 ### 🛠️ Building From Source (Personal Use)
 
@@ -164,14 +164,10 @@ Nocturne, sıfırdan Rust ile yazılmış bir Deezer masaüstü istemcisidir. Ze
 
 > **⚠️ Özel Mülkiyet, Kaynağı Görülebilir Yazılım (Proprietary Source-Available):** Bu proje açık kaynak **DEĞİLDİR**. Kaynak kodu yalnızca kendi kişisel bilgisayarınızda, özel ve ticari olmayan kullanım amacıyla klonlayıp derleyebilirsiniz. Kaynak kodun veya derlenmiş dosyaların (çalıştırılabilir dosyalar, kurulum sihirbazları, paketler veya arşivler) yeniden dağıtılması kesinlikle yasaktır. Tüm koşullar için [LICENSE.md](LICENSE.md) dosyasına bakın.
 
-### 🆕 v0.2.2 Yenilikleri
+### 🆕 v0.2.3 Yenilikleri
 
-* **Yenilenen arayüz:** Material tarzı yüzen paneller, ortak bir kontrol seti ve beş temanın tamamı için tonal renk paletleri.
-* **Dar pencerelerde daha iyi yerleşim:** Üst çubuk ve sayfa düğmeleri sadeleşir, ana sayfa ızgaraları iki sütuna iner, uzun başlıklar kısaltılır, Ayarlar ve iletişim kutuları pencereye sığar.
-* **Sürüklenebilir ilerleme çubuğu:** Sürüklerken süre önizlemesi imleci takip eder; bıraktığınızda o konuma atlanır.
-* **Linux ses:** Sadeleştirilmiş çıkış aygıtı listesi, iyileştirilmiş yeniden örnekleme ve örnekleme hızı geçişi, daha iyi aygıt hata yönetimi, etkin çıkış aygıtı ve biçiminin daha açık gösterimi.
-* **Çeviriler:** Ayarlar ve iletişim kutularında daha önce çevrilmemiş birçok metin artık çevrildi.
-* **Linux paketleri:** Windows kurulum sihirbazına ek olarak `.deb`, `.rpm` ve `.tar.gz`.
+* **Linux paket adı değişti:** `.deb` ve `.rpm` paketlerinin adı artık `nocturne-deezer`; böylece paket yöneticiniz bunları Debian tabanlı depolardaki ilgisiz `nocturne` paketiyle karıştırmaz. Uygulamanın ve `nocturne` komutunun adı aynı kalır.
+* **Güncelleme denetleyicisi:** Linux'ta indirme için yalnızca `nocturne-deezer` paketleri ve `nocturne-linux-x86_64.tar.gz` arşivi seçilir.
 
 ### ✨ Öne Çıkan Özellikler
 
@@ -208,7 +204,7 @@ Resmi derlemeler yalnızca [GitHub Releases](https://github.com/egehansimarikk/n
 
 #### Windows 10 / 11 (64-bit)
 
-1. **`Nocturne-Setup-v0.2.2-win64.exe`** dosyasını indirin.
+1. **`Nocturne-Setup-v0.2.3-win64.exe`** dosyasını indirin.
 2. Kurulum sihirbazını çalıştırarak Nocturne'ü kurun veya güncelleyin.
 
 **Microsoft Edge WebView2 Runtime** gereklidir (Windows 11'de ön yüklü gelir).
@@ -217,16 +213,20 @@ Resmi derlemeler yalnızca [GitHub Releases](https://github.com/egehansimarikk/n
 
 Örneğin Ubuntu 24.04 bu şartı karşılar; Ubuntu 22.04 ve Debian 12 karşılamaz. Sürümünüzü `ldd --version` ile kontrol edebilirsiniz. Aşağıdaki komutları indirdiğiniz dosyanın bulunduğu klasörde çalıştırın.
 
+> **v0.2.2 veya daha eskisinden geçiş:** `.deb` ve `.rpm` paketlerinin eski adı `nocturne` idi. Bunlardan birini kurduysanız yeni paketi kurmadan önce eskisini bir kez kaldırın (`sudo apt remove nocturne` veya `sudo dnf remove nocturne`); aksi halde iki paket de `/usr/bin/nocturne` dosyasını içerdiği için kurulum başarısız olur. Ayarlarınız ve önbelleğiniz korunur.
+>
+> Debian tabanlı depolardaki ilgisiz `nocturne` paketi de `/usr/bin/nocturne` dosyasını kurar; bu yüzden `nocturne-deezer` ile aynı anda kurulu olamaz. `nocturne` paketini kaldırmadan önce hangisinin kurulu olduğunu `dpkg -s nocturne` (Debian tabanlı) veya `rpm -qi nocturne` (Fedora) ile kontrol edin; bizim paketimizde bakımcı veya paketleyici olarak `egehansimarikk` yazar.
+
 **Debian / Ubuntu (`.deb`)**
 
 ```bash
-sudo apt install ./nocturne_0.2.2_amd64.deb
+sudo apt install ./nocturne-deezer_0.2.3_amd64.deb
 ```
 
 **Fedora (`.rpm`)**
 
 ```bash
-sudo dnf install ./nocturne-0.2.2-1.x86_64.rpm
+sudo dnf install ./nocturne-deezer-0.2.3-1.x86_64.rpm
 ```
 
 **Diğer dağıtımlar (`.tar.gz`)**
@@ -246,7 +246,7 @@ Kullanıcıya özel kurulum, programı `~/.local/bin` dizinine koyar; bu dizinin
 
 > **Linux'ta güncelleme:** Uygulama içi güncelleyici her dağıtımda `.deb` dosyasını tercih eder. `.rpm` veya `.tar.gz` ile kurduysanız uygun dosyayı GitHub Releases sayfasından indirin.
 
-**Kaldırma:** `sudo apt remove nocturne`, `sudo dnf remove nocturne` veya açtığınız arşivdeki `./uninstall.sh`. `~/.local/share/Nocturne` içindeki ayarlarınız ve önbelleğiniz silinmez.
+**Kaldırma:** `sudo apt remove nocturne-deezer`, `sudo dnf remove nocturne-deezer` veya açtığınız arşivdeki `./uninstall.sh`. `~/.local/share/Nocturne` içindeki ayarlarınız ve önbelleğiniz silinmez.
 
 ### 🛠️ Kaynak Koddan Derleme (Kişisel Kullanım)
 
