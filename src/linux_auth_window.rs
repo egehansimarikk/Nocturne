@@ -189,6 +189,9 @@ fn run_auth_window(
                     ResolvedStreamPayload::from_message(&payload),
                 ));
             }
+            Some("prefetch_stream" | "prefetch_error") => {
+                let _ = stream_tx.send(StreamResolution::prefetch_from_message(&payload));
+            }
             Some("state") => {
                 if let Ok(state) = serde_json::from_value::<PlaybackState>(payload) {
                     let _ = events_for_bridge.send(EngineEvent::State(state));

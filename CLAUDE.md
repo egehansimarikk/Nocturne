@@ -19,7 +19,7 @@ cargo clippy
 cargo fmt
 ```
 
-Tests exist only as inline `#[cfg(test)]` modules (in `main.rs`, `cover_cache.rs`, `output_recovery.rs`, `lyrics.rs`, `integrations.rs`, `audio_engine_linux.rs`, `webview_bridge_linux.rs`). Some of them are Linux-only because their modules are.
+Tests exist only as inline `#[cfg(test)]` modules (in `main.rs`, `cover_cache.rs`, `output_recovery.rs`, `gapless.rs`, `lyrics.rs`, `integrations.rs`, `audio_engine_linux.rs`, `webview_bridge_linux.rs`). Some of them are Linux-only because their modules are.
 
 Linux build deps: GTK 3, WebKitGTK 4.1 dev libraries, plus GStreamer plugins (base/good/bad/ugly/libav) at runtime. Windows needs the MSVC toolchain, the VS Build Tools C++ workload and the WebView2 runtime. `.cargo/config.toml` raises the main-thread stack to 8 MB on MSVC.
 
@@ -43,6 +43,8 @@ Both variants must expose the same public API used by `main.rs` and `settings_mo
 - **Linux:** a WebKitGTK webview handles the Deezer session and API (`/get_url` for media URLs). `audio_engine_linux.rs` downloads the stream itself, decrypts it (Blowfish-CBC with a per-track key derived from MD5), decodes with symphonia (FLAC/MP3), resamples, applies the DSP, and plays through cpal. Sample rate and bit depth are user-selectable. Login runs in a separate GTK window (`linux_auth_window.rs`), and the ARL and cookies persist under the data dir in `WebViewLinux/`.
 
 Linux output hot-plug recovery: `output_recovery.rs` is the pure state machine (retry backoff, fallback to default, return to the preferred device), driven by `AudioEngine::service_output` from the bridge loop. Detect device presence from `/proc/asound/cards`, never from cpal enumeration: `output_devices()` opens each PCM and silently skips busy ones, including the one in use. PipeWire keeps a card busy while a `default` stream is routed to it and releases it about 5 s after the stream closes, which is why the supervisor may close the fallback once to reclaim the preferred device. cpal error callbacks must not change play/pause state.
+
+Linux gapless playback: `main.rs` owns the queue and reports the upcoming track every tick (`DeezerEngine::set_next_track`); `gapless.rs` (pure state machine, run by the bridge loop) decides when to resolve and stage it. The web resolver's `prefetch_track` path must not touch `targetTrackId`. The staged track has its own buffer in `RingBufferState`, and the cpal callback switches to it mid-loop (`next_frame`), so UI/MPRIS metadata advances only on the reported `TrackTransition`. Each decoder is identified by a generation and may push, seek or fail only for the slot that owns it; only the active decoder consumes `has_seek`. On Linux the UI must not end tracks by position (`near_end` is Windows-only): the engine sends `TrackAdvanced` or `TrackEnded`.
 
 `spatial_audio.rs` and the biquad EQ design are shared by both engines.
 

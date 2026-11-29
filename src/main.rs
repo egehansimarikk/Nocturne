@@ -10,6 +10,8 @@ mod audio_engine;
 #[path = "audio_engine_linux.rs"]
 mod audio_engine;
 #[cfg(target_os = "linux")]
+mod gapless;
+#[cfg(target_os = "linux")]
 mod linux_auth_window;
 #[cfg(target_os = "linux")]
 mod mpris_linux;
@@ -805,10 +807,16 @@ impl NocturneApp {
                                         st.pending_switch,
                                     );
 
-                                    let near_end = seek_settled
+                                    // Linux'ta parça sonunu motor bildirir (`TrackEnded` ya
+                                    // da `TrackAdvanced`); erken ilerlemek sonu keser ve
+                                    // kesintisiz geçişi bozar.
+                                    let ends_by_position = !cfg!(target_os = "linux");
+                                    let near_end = ends_by_position
+                                        && seek_settled
                                         && app.state.duration > 3.0
                                         && st.current_time >= app.state.duration - 0.45;
-                                    let ended_stopped = seek_settled
+                                    let ended_stopped = ends_by_position
+                                        && seek_settled
                                         && app.state.duration > 3.0
                                         && !st.is_playing
                                         && st.current_time >= app.state.duration - 1.2;
@@ -836,6 +844,16 @@ impl NocturneApp {
                             EngineEvent::TrackEnded => {
                                 if app.last_track_advance.elapsed() > Duration::from_secs(2) {
                                     app.handle_track_ended();
+                                    should_notify = true;
+                                }
+                            }
+                            #[cfg(target_os = "linux")]
+                            EngineEvent::TrackAdvanced {
+                                track_id,
+                                play_sequence,
+                            } => {
+                                if app.engine.is_current_play_sequence(play_sequence) {
+                                    app.apply_gapless_advance(track_id);
                                     should_notify = true;
                                 }
                             }
@@ -996,6 +1014,11 @@ impl NocturneApp {
                             }
                         }
                     }
+
+                    // Atlama, sıra, karışık ya da tekrar değişimi adayı değiştirir;
+                    // motor eski hazırlığı o zaman atar.
+                    #[cfg(target_os = "linux")]
+                    app.engine.set_next_track(app.gapless_next_track());
 
                     while let Ok(res) = app.bg_rx.try_recv() {
                         match res {
@@ -3023,6 +3046,32 @@ impl NocturneApp {
             return;
         }
         self.play_next();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn gapless_next_track(&self) -> Option<u64> {
+        gapless::next_queue_index(self.queue.len(), self.queue_index, self.repeat_mode)
+            .and_then(|index| self.queue.get(index))
+            .map(|track| track.id)
+    }
+
+    /// Motor sıradaki parçaya kendiliğinden geçti: arayüzü yeni parçaya taşı.
+    /// Motora yeni bir oynatma isteği gönderilmez.
+    #[cfg(target_os = "linux")]
+    fn apply_gapless_advance(&mut self, track_id: u64) {
+        let next = gapless::next_queue_index(self.queue.len(), self.queue_index, self.repeat_mode)
+            .and_then(|index| Some((index, self.queue.get(index)?.clone())))
+            .filter(|(_, track)| track.id == track_id);
+        self.engine.forget_next_track();
+        match next {
+            Some((index, track)) => {
+                self.queue_index = Some(index);
+                // Yazı alanının odağı kullanıcıda kalır (`play_queue_index`'ten farklı).
+                self.select_track_optimistic(&track);
+            }
+            // Sıra tam geçiş anında değişti: doğru parçaya olağan yoldan geç.
+            None => self.handle_track_ended(),
+        }
     }
 
     fn stop_playback(&mut self) {

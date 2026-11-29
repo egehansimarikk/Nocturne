@@ -591,6 +591,43 @@ struct RingBufferState {
     pause_requested: bool,
     /// Geçerli parça bir hatayla durdu; yeniden seçilene kadar çalınamaz.
     failed: bool,
+    /// Kesintisiz geçiş için hazırlanan sıradaki parça.
+    next: Option<StagedTrack>,
+    /// Çalan ve hazırlanan parçaların çözücü kimlikleri bu sayaçtan gelir.
+    last_generation: u64,
+    /// Geri çağırmanın yaptığı, henüz okunmamış parça geçişi.
+    transition: Option<TrackTransition>,
+}
+
+/// Sıradaki parçanın ayrı tamponu. Çalan parçanın tamponundan ayrı durduğundan
+/// seek ya da iptal onu etkilemeden atabilir ya da koruyabilir. Örnekler her
+/// zaman `buffer_sample_rate` hızındadır; hız değişirse tümü atılır.
+struct StagedTrack {
+    generation: u64,
+    track_id: u64,
+    samples: VecDeque<f32>,
+    total_frames: u64,
+    decoding_finished: bool,
+    source: Option<SourceInfo>,
+}
+
+/// Sesin bir parçadan sıradakine geçtiği an.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackTransition {
+    pub from_track_id: u64,
+    pub to_track_id: u64,
+}
+
+/// Tek kilit altında okunan, kendi içinde tutarlı oynatma durumu.
+#[derive(Debug, Clone, Default)]
+pub struct PlaybackPoll {
+    pub snapshot: PlaybackSnapshot,
+    /// Son yoklamadan beri sıradaki parçaya geçildiyse.
+    pub transition: Option<TrackTransition>,
+    /// Hazırlanmakta olan parça.
+    pub staged_track_id: Option<u64>,
+    /// Çalan parça yüklü ve hatasız: sıradaki hazırlanabilir.
+    pub ready_for_next: bool,
 }
 
 impl RingBufferState {
@@ -608,7 +645,135 @@ impl RingBufferState {
             loading: false,
             pause_requested: false,
             failed: false,
+            next: None,
+            last_generation: 0,
+            transition: None,
         }
+    }
+
+    fn new_generation(&mut self) -> u64 {
+        self.last_generation += 1;
+        self.last_generation
+    }
+
+    /// Bu çözücünün parçası hâlâ çalınıyor ya da hazırlanıyor mu.
+    fn owns(&self, generation: u64) -> bool {
+        self.track_generation == generation || self.is_staged(generation)
+    }
+
+    /// Bu çözücünün tamponundaki örnek sayısı; parçası artık yoksa `None`.
+    fn buffered_len(&self, generation: u64) -> Option<usize> {
+        if self.track_generation == generation {
+            return Some(self.samples.len());
+        }
+        self.next
+            .as_ref()
+            .filter(|next| next.generation == generation)
+            .map(|next| next.samples.len())
+    }
+
+    fn is_staged(&self, generation: u64) -> bool {
+        self.next
+            .as_ref()
+            .is_some_and(|next| next.generation == generation)
+    }
+
+    /// Sıradaki parça için boş bir tampon açar; çalan parça yoksa `None`.
+    fn stage(&mut self, track_id: u64, fallback_duration_sec: f64) -> Option<u64> {
+        if self.loading || self.failed || self.active_track_id == 0 {
+            return None;
+        }
+        let generation = self.new_generation();
+        let rate = self.buffer_sample_rate.max(1) as f64;
+        self.next = Some(StagedTrack {
+            generation,
+            track_id,
+            samples: VecDeque::new(),
+            total_frames: (fallback_duration_sec.max(0.0) * rate) as u64,
+            decoding_finished: false,
+            source: None,
+        });
+        Some(generation)
+    }
+
+    /// Çözücünün okuduğu kaynak bilgisini kendi parçasına yazar ve
+    /// `(kaynak hızı, çıkış hızı)` döndürür. Parça artık yoksa `None`.
+    fn set_source(
+        &mut self,
+        generation: u64,
+        source: SourceInfo,
+        total_src_frames: u64,
+    ) -> Option<(u32, u32)> {
+        let out_sr = self.buffer_sample_rate.max(1);
+        // Hız bildirilmemişse yalnızca yeniden örnekleme için çıkış hızı varsayılır.
+        let src_sr = source.sample_rate.unwrap_or(out_sr);
+        let total =
+            (total_src_frames > 0).then(|| rescale_frames(total_src_frames, src_sr, out_sr));
+        let (total_slot, source_slot) = if self.track_generation == generation {
+            (&mut self.total_frames, &mut self.source)
+        } else {
+            let next = self.next.as_mut().filter(|n| n.generation == generation)?;
+            (&mut next.total_frames, &mut next.source)
+        };
+        if let Some(total) = total {
+            *total_slot = total;
+        }
+        *source_slot = Some(source);
+        Some((src_sr, out_sr))
+    }
+
+    /// Hazırlanan parça başarısız oldu; çalan parça etkilenmez.
+    fn drop_staged(&mut self, generation: u64) -> bool {
+        let staged = self.is_staged(generation);
+        if staged {
+            self.next = None;
+        }
+        staged
+    }
+
+    fn pop_current(&mut self) -> Option<(f32, f32)> {
+        if self.samples.len() < 2 {
+            return None;
+        }
+        let frame = (self.samples.pop_front()?, self.samples.pop_front()?);
+        self.played_frames += 1;
+        Some(frame)
+    }
+
+    /// Çalınacak sıradaki kare. Çalan parça tamamen tükendiyse ve sıradaki
+    /// hazırsa **aynı karede** ona geçer; araya sessizlik girmez. `None`, çalınacak
+    /// ses olmadığını bildirir.
+    fn next_frame(&mut self, seek_pending: bool) -> Option<(f32, f32)> {
+        if let Some(frame) = self.pop_current() {
+            return Some(frame);
+        }
+        if !self.decoding_finished || seek_pending || !self.promote_staged() {
+            return None;
+        }
+        self.pop_current()
+    }
+
+    fn promote_staged(&mut self) -> bool {
+        // Henüz sesi olmayan parçaya geçilmez; parça sonu olağan yoldan işlenir.
+        if !self.next.as_ref().is_some_and(|n| n.samples.len() >= 2) {
+            return false;
+        }
+        let Some(next) = self.next.take() else {
+            return false;
+        };
+        self.transition = Some(TrackTransition {
+            from_track_id: self.active_track_id,
+            to_track_id: next.track_id,
+        });
+        self.active_track_id = next.track_id;
+        self.samples = next.samples;
+        self.total_frames = next.total_frames;
+        self.played_frames = 0;
+        self.decoding_finished = next.decoding_finished;
+        self.source = next.source;
+        // Eski parçanın çözücüsü bundan sonra kendini geçersiz görür.
+        self.track_generation = next.generation;
+        true
     }
 
     /// Tamponu boşaltır ve eski çözücüyü geçersizleştirir. Duraklatma niyetine dokunmaz.
@@ -619,7 +784,9 @@ impl RingBufferState {
         self.decoding_finished = true;
         self.loading = false;
         self.failed = false;
-        self.track_generation = self.track_generation.wrapping_add(1);
+        self.next = None;
+        self.transition = None;
+        self.track_generation = self.new_generation();
     }
 
     fn set_paused(&mut self, paused: bool, is_playing: &AtomicBool) {
@@ -673,6 +840,7 @@ impl RingBufferState {
         }
         is_playing.store(false, Ordering::SeqCst);
         self.samples.clear();
+        self.next = None;
         self.decoding_finished = false;
         self.loading = false;
         self.failed = true;
@@ -1379,6 +1547,7 @@ impl AudioEngine {
         let vol_cb = Arc::clone(&self.volume_bits);
         let ended_cb = Arc::clone(&self.on_track_ended);
         let active_epoch_cb = Arc::clone(&self.active_stream_epoch);
+        let has_seek_cb = Arc::clone(&self.has_seek);
         let error_streak = Arc::new(AtomicU32::new(0));
         let data_error_streak = Arc::clone(&error_streak);
         let active_epoch_err = Arc::clone(&self.active_stream_epoch);
@@ -1414,12 +1583,10 @@ impl AudioEngine {
                     let mut raw_pairs = Vec::with_capacity(frame_count);
 
                     if let Ok(mut rb) = ring_cb.lock() {
+                        let seek_pending = has_seek_cb.load(Ordering::SeqCst);
                         for _ in 0..frame_count {
-                            if let (Some(l), Some(r)) =
-                                (rb.samples.pop_front(), rb.samples.pop_front())
-                            {
-                                raw_pairs.push((l, r));
-                                rb.played_frames += 1;
+                            if let Some(frame) = rb.next_frame(seek_pending) {
+                                raw_pairs.push(frame);
                             } else {
                                 raw_pairs.push((0.0, 0.0));
                                 if rb.decoding_finished && rb.played_frames > 0 {
@@ -1624,9 +1791,14 @@ impl AudioEngine {
         let ms = (position_secs.max(0.0) * 1000.0) as u64;
         // Halka kilidi altında ayarlanır ki çözücü, parça sonunu işaretlerken bekleyen
         // bir seek'i kaçırmasın (bkz. `mark_decoding_finished`).
-        let _ring = self.ring.lock();
+        let mut ring = self.ring.lock();
         self.seek_target_ms.store(ms, Ordering::SeqCst);
         self.has_seek.store(true, Ordering::SeqCst);
+        // Çözücü yeni konuma gidene kadar parça "bitmiş" değildir; aksi halde
+        // boşalan tampon sıradaki parçaya geçirirdi.
+        if let Ok(rb) = ring.as_mut() {
+            rb.decoding_finished = false;
+        }
     }
 
     pub fn stop_playback(&self) {
@@ -1663,23 +1835,72 @@ impl AudioEngine {
         }
     }
 
-    pub fn get_playback_snapshot(&self) -> PlaybackSnapshot {
+    /// Durumu, bekleyen geçişi ve hazırlık bilgisini tek kilit altında okur; geçiş
+    /// anında yeni parça kimliği eski üst veriyle eşleşemez.
+    pub fn poll_playback(&self) -> PlaybackPoll {
         let volume = f32::from_bits(self.volume_bits.load(Ordering::Relaxed));
-        if let Ok(rb) = self.ring.lock() {
-            let sr = rb.buffer_sample_rate.max(1) as f64;
-            PlaybackSnapshot {
+        let Ok(mut rb) = self.ring.lock() else {
+            return PlaybackPoll {
+                snapshot: PlaybackSnapshot {
+                    volume,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+        };
+        let sr = rb.buffer_sample_rate.max(1) as f64;
+        PlaybackPoll {
+            snapshot: PlaybackSnapshot {
                 track_id: rb.active_track_id,
                 is_playing: rb.reports_playing(&self.is_playing),
                 position_secs: rb.played_frames as f64 / sr,
                 duration_secs: rb.total_frames as f64 / sr,
                 volume,
-            }
-        } else {
-            PlaybackSnapshot {
-                volume,
-                ..Default::default()
-            }
+            },
+            transition: rb.transition.take(),
+            staged_track_id: rb.next.as_ref().map(|next| next.track_id),
+            ready_for_next: !rb.loading && !rb.failed && rb.active_track_id > 0,
         }
+    }
+
+    /// Sıradaki parçayı, çalana dokunmadan arka planda indirip çözmeye başlar.
+    /// Çalan parça yoksa `false`.
+    pub fn stage_next(&self, stream: StreamSource) -> bool {
+        let generation = self
+            .ring
+            .lock()
+            .ok()
+            .and_then(|mut rb| rb.stage(stream.track_id, stream.duration_sec));
+        let Some(generation) = generation else {
+            return false;
+        };
+        spawn_decoder(self.decoder_handles(), generation, stream);
+        true
+    }
+
+    /// Hazırlanan parçayı atar; çözücüsü kendiliğinden çıkar.
+    pub fn cancel_next(&self) {
+        if let Ok(mut rb) = self.ring.lock() {
+            rb.next = None;
+        }
+    }
+
+    /// Geçişten sonra rozetteki kaynak bilgisini yeni parçaya göre yazar.
+    pub fn refresh_source_badge(&self) {
+        let Some((source, format)) = self
+            .ring
+            .lock()
+            .ok()
+            .and_then(|rb| Some((rb.source?, rb.output_format?)))
+        else {
+            return;
+        };
+        publish_source_badge(
+            &self.diagnostics,
+            &self.diagnostics_revision,
+            &source,
+            format,
+        );
     }
 
     /// Kullanıcıya gösterilecek çıkış aygıtları. ALSA her kart için onlarca
@@ -1734,275 +1955,363 @@ impl AudioEngine {
             rb.track_generation
         };
 
-        let ring = Arc::clone(&self.ring);
-        let is_playing = Arc::clone(&self.is_playing);
-        let stop_signal = Arc::clone(&self.stop_signal);
-        let has_seek = Arc::clone(&self.has_seek);
-        let seek_target_ms = Arc::clone(&self.seek_target_ms);
-        let diagnostics = Arc::clone(&self.diagnostics);
-        let diagnostics_revision = Arc::clone(&self.diagnostics_revision);
-        let errors = self.errors.clone();
-        let failure_ring = Arc::clone(&self.ring);
-        let failure_playing = Arc::clone(&self.is_playing);
+        spawn_decoder(
+            self.decoder_handles(),
+            generation,
+            StreamSource {
+                track_id,
+                stream_track_id,
+                url: stream_url,
+                format_hint,
+                used_fallback,
+                duration_sec: fallback_duration_sec,
+            },
+        );
 
-        thread::spawn(move || {
-            // `Ok` = parça bitti ya da iptal edildi; `Err` = kullanıcıya bildirilecek hata.
-            let run = move || -> Result<(), String> {
-                let cancelled = || {
-                    stop_signal.load(Ordering::SeqCst)
-                        || ring
-                            .lock()
-                            .map(|rb| rb.track_generation != generation)
-                            .unwrap_or(true)
+        Ok(())
+    }
+
+    fn decoder_handles(&self) -> DecoderHandles {
+        DecoderHandles {
+            ring: Arc::clone(&self.ring),
+            is_playing: Arc::clone(&self.is_playing),
+            stop_signal: Arc::clone(&self.stop_signal),
+            has_seek: Arc::clone(&self.has_seek),
+            seek_target_ms: Arc::clone(&self.seek_target_ms),
+            diagnostics: Arc::clone(&self.diagnostics),
+            diagnostics_revision: Arc::clone(&self.diagnostics_revision),
+            errors: self.errors.clone(),
+        }
+    }
+}
+
+/// Çözücü iş parçacığının motorla paylaştığı durum.
+struct DecoderHandles {
+    ring: Arc<Mutex<RingBufferState>>,
+    is_playing: Arc<AtomicBool>,
+    stop_signal: Arc<AtomicBool>,
+    has_seek: Arc<AtomicBool>,
+    seek_target_ms: Arc<AtomicU64>,
+    diagnostics: Arc<Mutex<AudioDiagnostics>>,
+    diagnostics_revision: Arc<AtomicU64>,
+    errors: ErrorReporter,
+}
+
+/// `generation` kimlikli parçayı (çalan ya da hazırlanan) arka planda indirip
+/// çözer. Parça artık o kimlikle yaşamıyorsa iş parçacığı çıkar.
+fn spawn_decoder(handles: DecoderHandles, generation: u64, stream: StreamSource) {
+    let StreamSource {
+        track_id,
+        stream_track_id,
+        url: stream_url,
+        format_hint,
+        used_fallback,
+        ..
+    } = stream;
+    let DecoderHandles {
+        ring,
+        is_playing,
+        stop_signal,
+        has_seek,
+        seek_target_ms,
+        diagnostics,
+        diagnostics_revision,
+        errors,
+    } = handles;
+    let failure_ring = Arc::clone(&ring);
+    let failure_playing = Arc::clone(&is_playing);
+
+    thread::spawn(move || {
+        // `Ok` = parça bitti ya da iptal edildi; `Err` = kullanıcıya bildirilecek hata.
+        let run = move || -> Result<(), String> {
+            let cancelled = || {
+                stop_signal.load(Ordering::SeqCst)
+                    || ring.lock().map(|rb| !rb.owns(generation)).unwrap_or(true)
+            };
+            let client = build_stream_client(CONNECT_TIMEOUT, STALL_TIMEOUT)?;
+            let Some(encrypted_bytes) = download_stream(&client, &stream_url, cancelled)? else {
+                return Ok(());
+            };
+
+            let blowfish_key = derive_deezer_blowfish_key(stream_track_id);
+            let decrypted = decrypt_deezer_stream(encrypted_bytes, &blowfish_key);
+            let cursor = Cursor::new(decrypted);
+            let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
+
+            let mut hint = Hint::new();
+            let ext = if format_hint.to_ascii_uppercase().contains("FLAC") {
+                "flac"
+            } else {
+                "mp3"
+            };
+            hint.with_extension(ext);
+
+            let probed = symphonia::default::get_probe()
+                .format(
+                    &hint,
+                    mss,
+                    // MP3 kodlayıcı boşluklarını kırp: yoksa parçalar arasında
+                    // duyulur sessizlik kalır.
+                    &FormatOptions {
+                        enable_gapless: true,
+                        ..Default::default()
+                    },
+                    &MetadataOptions::default(),
+                )
+                .map_err(|e| format!("Ses biçimi tanınamadı: {e}"))?;
+
+            let mut format = probed.format;
+            let track = format
+                .tracks()
+                .iter()
+                .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+                .cloned()
+                .ok_or_else(|| "Akışta çalınabilir ses izi yok".to_string())?;
+
+            let symphonia_track_id = track.id;
+            let total_src_frames = track.codec_params.n_frames.unwrap_or(0);
+            let source = SourceInfo::detect(&track.codec_params);
+            eprintln!(
+                "{}",
+                source_diagnostic_line(track_id, &source, used_fallback, &format_hint)
+            );
+
+            // Çıkış hızı halka kilidi altında okunur; yeniden kurulumla yarışmaz.
+            let (src_sr, initial_out_sr, output_format) = {
+                let Ok(mut rb) = ring.lock() else {
+                    return Ok(());
                 };
-                let client = build_stream_client(CONNECT_TIMEOUT, STALL_TIMEOUT)?;
-                let Some(encrypted_bytes) = download_stream(&client, &stream_url, cancelled)?
+                let Some((src_sr, out_sr)) = rb.set_source(generation, source, total_src_frames)
                 else {
                     return Ok(());
                 };
-
-                let blowfish_key = derive_deezer_blowfish_key(stream_track_id);
-                let decrypted = decrypt_deezer_stream(encrypted_bytes, &blowfish_key);
-                let cursor = Cursor::new(decrypted);
-                let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
-
-                let mut hint = Hint::new();
-                let ext = if format_hint.to_ascii_uppercase().contains("FLAC") {
-                    "flac"
-                } else {
-                    "mp3"
-                };
-                hint.with_extension(ext);
-
-                let probed = symphonia::default::get_probe()
-                    .format(
-                        &hint,
-                        mss,
-                        &FormatOptions::default(),
-                        &MetadataOptions::default(),
-                    )
-                    .map_err(|e| format!("Ses biçimi tanınamadı: {e}"))?;
-
-                let mut format = probed.format;
-                let track = format
-                    .tracks()
-                    .iter()
-                    .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-                    .cloned()
-                    .ok_or_else(|| "Akışta çalınabilir ses izi yok".to_string())?;
-
-                let symphonia_track_id = track.id;
-                let total_src_frames = track.codec_params.n_frames.unwrap_or(0);
-                let source = SourceInfo::detect(&track.codec_params);
-                eprintln!(
-                    "{}",
-                    source_diagnostic_line(track_id, &source, used_fallback, &format_hint)
-                );
-
-                // Çıkış hızı halka kilidi altında okunur; yeniden kurulumla yarışmaz.
-                let (src_sr, initial_out_sr, source) = {
-                    let Ok(mut rb) = ring.lock() else {
-                        return Ok(());
-                    };
-                    if rb.track_generation != generation {
-                        return Ok(());
-                    }
-                    let out_sr = rb.buffer_sample_rate.max(1);
-                    // Hız bildirilmemişse yalnızca yeniden örnekleme için çıkış hızı varsayılır.
-                    let src_sr = source.sample_rate.unwrap_or(out_sr);
-                    if total_src_frames > 0 {
-                        rb.total_frames = rescale_frames(total_src_frames, src_sr, out_sr);
-                    }
-                    rb.source = Some(source);
-                    (src_sr, out_sr, source)
-                };
-                let output_format = ring.lock().ok().and_then(|rb| rb.output_format);
-
-                if let Some(format) = output_format
-                    && let Ok(mut diag) = diagnostics.lock()
-                    && diag.sample_rate > 0
-                {
-                    let badge = Self::compose_badge(
-                        Some(&source),
-                        diag.sample_rate,
-                        &sample_format_label(format),
-                    );
-                    if diag.badge != badge {
-                        diag.badge = badge;
-                        diagnostics_revision.fetch_add(1, Ordering::Release);
-                    }
-                }
-
-                let mut decoder = symphonia::default::get_codecs()
-                    .make(&track.codec_params, &DecoderOptions::default())
-                    .map_err(|e| format!("Ses çözücü oluşturulamadı: {e}"))?;
-
-                match ring.lock() {
-                    Ok(mut rb) if rb.track_generation == generation => {
-                        rb.finish_loading(&is_playing);
-                    }
-                    _ => return Ok(()),
-                }
-
-                let mut resampler = SincResampler::new(src_sr, initial_out_sr);
-                let mut resampled: Vec<(f32, f32)> = Vec::new();
-                // Parça sonunda çözücü çıkmaz; çıkış hızı değişirse ya da seek gelirse
-                // tampondaki son saniyeleri yeniden üretebilmek için bekler.
-                let mut at_eof = false;
-                // Seek, hedeften önceki bir paket başına iner; aradaki kaynak kareleri atılır.
-                let mut skip_src_frames: u64 = 0;
-                // Kırpılmış ya da bozuk akışı olağan parça sonundan ayırmak için.
-                let mut decoded_any = false;
-                let mut decoded_end_ts: u64 = 0;
-                let mut decode_error_streak: u32 = 0;
-
-                loop {
-                    if stop_signal.load(Ordering::SeqCst) {
-                        break;
-                    }
-
-                    let (ring_sr, buffered_len) = match ring.lock() {
-                        Ok(rb) if rb.track_generation == generation => {
-                            (rb.buffer_sample_rate, rb.samples.len())
-                        }
-                        _ => break,
-                    };
-                    if resampler.dst_sr() != ring_sr {
-                        resampler = SincResampler::new(src_sr, ring_sr);
-                    }
-
-                    if has_seek.swap(false, Ordering::SeqCst) {
-                        let target_ms = seek_target_ms.load(Ordering::SeqCst);
-                        let target_ts = (target_ms * src_sr as u64) / 1000;
-                        match format.seek(
-                            symphonia::core::formats::SeekMode::Accurate,
-                            symphonia::core::formats::SeekTo::TimeStamp {
-                                ts: target_ts,
-                                track_id: symphonia_track_id,
-                            },
-                        ) {
-                            Ok(seeked) => {
-                                decoder.reset();
-                                resampler.reset();
-                                at_eof = false;
-                                skip_src_frames =
-                                    seeked.required_ts.saturating_sub(seeked.actual_ts);
-                                decoded_any = true;
-                                decoded_end_ts = seeked.required_ts;
-                                if let Ok(mut rb) = ring.lock()
-                                    && rb.track_generation == generation
-                                {
-                                    rb.samples.clear();
-                                    rb.decoding_finished = false;
-                                    rb.played_frames =
-                                        (target_ms * rb.buffer_sample_rate as u64) / 1000;
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("[AudioEngine Linux] Seek başarısız: {e}");
-                                if at_eof {
-                                    mark_decoding_finished(&ring, generation, &has_seek);
-                                }
-                            }
-                        }
-                        continue;
-                    }
-
-                    if at_eof || buffered_len > (ring_sr as usize * 2 * 4) {
-                        thread::sleep(Duration::from_millis(20));
-                        continue;
-                    }
-
-                    let packet = match format.next_packet() {
-                        Ok(p) => p,
-                        Err(e) if !is_end_of_stream(&e) => {
-                            return Err(format!("Ses akışı okunamadı: {e}"));
-                        }
-                        Err(_) => {
-                            if !decoded_any {
-                                return Err("Akıştan hiç ses çözülemedi".to_string());
-                            }
-                            // FLAC üst bilgisindeki kare sayısı kesindir; MP3'te tahmin olabilir.
-                            if source.codec == "FLAC"
-                                && is_truncated(decoded_end_ts, total_src_frames, src_sr)
-                            {
-                                return Err("Ses akışı eksik: parça erken bitti".to_string());
-                            }
-                            // Parça sonu: filtrenin ertelediği son kareleri de çal.
-                            resampled.clear();
-                            resampler.flush(&mut resampled);
-                            if push_frames(&ring, generation, resampler.dst_sr(), &resampled)
-                                == PushOutcome::TrackChanged
-                            {
-                                break;
-                            }
-                            mark_decoding_finished(&ring, generation, &has_seek);
-                            at_eof = true;
-                            continue;
-                        }
-                    };
-
-                    if packet.track_id() != symphonia_track_id {
-                        continue;
-                    }
-
-                    decoded_end_ts = decoded_end_ts.max(packet.ts() + packet.dur());
-
-                    let decoded = match decoder.decode(&packet) {
-                        Ok(d) => d,
-                        Err(e) => {
-                            decode_error_streak += 1;
-                            if decode_error_is_fatal(&e, decode_error_streak) {
-                                return Err(format!("Ses çözülemedi: {e}"));
-                            }
-                            continue;
-                        }
-                    };
-                    decode_error_streak = 0;
-                    decoded_any = true;
-
-                    let spec = *decoded.spec();
-                    let ch_count = spec.channels.count();
-                    let mut sample_buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-                    sample_buf.copy_interleaved_ref(decoded);
-                    let interleaved = sample_buf.samples();
-
-                    let mut stereo_frames = Vec::with_capacity(interleaved.len() / ch_count.max(1));
-                    for chunk in interleaved.chunks(ch_count.max(1)) {
-                        let l = chunk.first().copied().unwrap_or(0.0);
-                        let r = if ch_count > 1 { chunk[1] } else { l };
-                        stereo_frames.push((l, r));
-                    }
-
-                    let skip = (skip_src_frames as usize).min(stereo_frames.len());
-                    skip_src_frames -= skip as u64;
-
-                    resampled.clear();
-                    resampler.process(&stereo_frames[skip..], &mut resampled);
-
-                    // Eski hızda üretilmiş kareler reddedilir; bekleyen seek yeni hızla devam eder.
-                    if push_frames(&ring, generation, resampler.dst_sr(), &resampled)
-                        == PushOutcome::TrackChanged
-                    {
-                        break;
-                    }
-                }
-                Ok(())
+                // Hazırlanan parçanın rozeti ancak geçişte yazılır.
+                let format = (rb.track_generation == generation)
+                    .then_some(rb.output_format)
+                    .flatten();
+                (src_sr, out_sr, format)
             };
 
-            if let Err(message) = run() {
-                // Parça bu arada değiştiyse ya da durdurulduysa hata artık ilgisizdir.
-                let still_current = failure_ring
-                    .lock()
-                    .map(|mut rb| rb.fail_track(generation, &failure_playing))
-                    .unwrap_or(false);
-                if still_current {
-                    errors.report(track_id, message);
+            if let Some(format) = output_format {
+                publish_source_badge(&diagnostics, &diagnostics_revision, &source, format);
+            }
+
+            let mut decoder = symphonia::default::get_codecs()
+                .make(&track.codec_params, &DecoderOptions::default())
+                .map_err(|e| format!("Ses çözücü oluşturulamadı: {e}"))?;
+
+            match ring.lock() {
+                Ok(mut rb) if rb.track_generation == generation => {
+                    rb.finish_loading(&is_playing);
+                }
+                Ok(rb) if rb.is_staged(generation) => {}
+                _ => return Ok(()),
+            }
+
+            let mut resampler = SincResampler::new(src_sr, initial_out_sr);
+            let mut resampled: Vec<(f32, f32)> = Vec::new();
+            // Parça sonunda çözücü çıkmaz; çıkış hızı değişirse ya da seek gelirse
+            // tampondaki son saniyeleri yeniden üretebilmek için bekler.
+            let mut at_eof = false;
+            // Seek, hedeften önceki bir paket başına iner; aradaki kaynak kareleri atılır.
+            let mut skip_src_frames: u64 = 0;
+            // Kırpılmış ya da bozuk akışı olağan parça sonundan ayırmak için.
+            let mut decoded_any = false;
+            let mut decoded_end_ts: u64 = 0;
+            let mut decode_error_streak: u32 = 0;
+
+            loop {
+                if stop_signal.load(Ordering::SeqCst) {
+                    break;
+                }
+
+                // Bekleyen seek yalnızca çalan parçanın çözücüsüne aittir ve
+                // sahiplikle aynı kilit altında alınır.
+                let (ring_sr, buffered_len, seek_requested) = match ring.lock() {
+                    Ok(rb) => {
+                        let Some(buffered_len) = rb.buffered_len(generation) else {
+                            break;
+                        };
+                        let seek = rb.track_generation == generation
+                            && has_seek.swap(false, Ordering::SeqCst);
+                        (rb.buffer_sample_rate, buffered_len, seek)
+                    }
+                    Err(_) => break,
+                };
+                if resampler.dst_sr() != ring_sr {
+                    resampler = SincResampler::new(src_sr, ring_sr);
+                }
+
+                if seek_requested {
+                    let target_ms = seek_target_ms.load(Ordering::SeqCst);
+                    let target_ts = (target_ms * src_sr as u64) / 1000;
+                    match format.seek(
+                        symphonia::core::formats::SeekMode::Accurate,
+                        symphonia::core::formats::SeekTo::TimeStamp {
+                            ts: target_ts,
+                            track_id: symphonia_track_id,
+                        },
+                    ) {
+                        Ok(seeked) => {
+                            decoder.reset();
+                            resampler.reset();
+                            at_eof = false;
+                            skip_src_frames = seeked.required_ts.saturating_sub(seeked.actual_ts);
+                            decoded_any = true;
+                            decoded_end_ts = seeked.required_ts;
+                            if let Ok(mut rb) = ring.lock()
+                                && rb.track_generation == generation
+                            {
+                                rb.samples.clear();
+                                rb.decoding_finished = false;
+                                rb.played_frames =
+                                    (target_ms * rb.buffer_sample_rate as u64) / 1000;
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("[AudioEngine Linux] Seek başarısız: {e}");
+                            if at_eof {
+                                mark_decoding_finished(&ring, generation, &has_seek);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if at_eof || buffered_len > (ring_sr as usize * 2 * 4) {
+                    thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+
+                let packet = match format.next_packet() {
+                    Ok(p) => p,
+                    Err(e) if !is_end_of_stream(&e) => {
+                        return Err(format!("Ses akışı okunamadı: {e}"));
+                    }
+                    Err(_) => {
+                        if !decoded_any {
+                            return Err("Akıştan hiç ses çözülemedi".to_string());
+                        }
+                        // FLAC üst bilgisindeki kare sayısı kesindir; MP3'te tahmin olabilir.
+                        if source.codec == "FLAC"
+                            && is_truncated(decoded_end_ts, total_src_frames, src_sr)
+                        {
+                            return Err("Ses akışı eksik: parça erken bitti".to_string());
+                        }
+                        // Parça sonu: filtrenin ertelediği son kareleri de çal.
+                        resampled.clear();
+                        resampler.flush(&mut resampled);
+                        if push_frames(&ring, generation, resampler.dst_sr(), &resampled)
+                            == PushOutcome::TrackChanged
+                        {
+                            break;
+                        }
+                        mark_decoding_finished(&ring, generation, &has_seek);
+                        at_eof = true;
+                        continue;
+                    }
+                };
+
+                if packet.track_id() != symphonia_track_id {
+                    continue;
+                }
+
+                decoded_end_ts = decoded_end_ts.max(packet.ts() + packet.dur());
+
+                let decoded = match decoder.decode(&packet) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        decode_error_streak += 1;
+                        if decode_error_is_fatal(&e, decode_error_streak) {
+                            return Err(format!("Ses çözülemedi: {e}"));
+                        }
+                        continue;
+                    }
+                };
+                decode_error_streak = 0;
+                decoded_any = true;
+
+                let spec = *decoded.spec();
+                let ch_count = spec.channels.count();
+                let mut sample_buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+                sample_buf.copy_interleaved_ref(decoded);
+                let interleaved = sample_buf.samples();
+
+                let mut stereo_frames = Vec::with_capacity(interleaved.len() / ch_count.max(1));
+                for chunk in interleaved.chunks(ch_count.max(1)) {
+                    let l = chunk.first().copied().unwrap_or(0.0);
+                    let r = if ch_count > 1 { chunk[1] } else { l };
+                    stereo_frames.push((l, r));
+                }
+
+                let skip = (skip_src_frames as usize).min(stereo_frames.len());
+                skip_src_frames -= skip as u64;
+
+                resampled.clear();
+                resampler.process(&stereo_frames[skip..], &mut resampled);
+
+                // Eski hızda üretilmiş kareler reddedilir; bekleyen seek yeni hızla devam eder.
+                if push_frames(&ring, generation, resampler.dst_sr(), &resampled)
+                    == PushOutcome::TrackChanged
+                {
+                    break;
                 }
             }
-        });
+            Ok(())
+        };
 
-        Ok(())
+        if let Err(message) = run() {
+            // Parça bu arada değiştiyse ya da durdurulduysa hata artık ilgisizdir.
+            // Hazırlanan parçanın hatası sessizce atılır; geçiş olağan yoldan olur.
+            let still_current = failure_ring
+                .lock()
+                .map(|mut rb| {
+                    if rb.drop_staged(generation) {
+                        eprintln!("[AudioEngine Linux] Sıradaki parça hazırlanamadı: {message}");
+                        false
+                    } else {
+                        rb.fail_track(generation, &failure_playing)
+                    }
+                })
+                .unwrap_or(false);
+            if still_current {
+                errors.report(track_id, message);
+            }
+        }
+    });
+}
+
+/// Bir parçanın şifreli akışı ve onu çözmek için gerekenler.
+#[derive(Debug, Clone)]
+pub struct StreamSource {
+    /// Arayüzün istediği parça.
+    pub track_id: u64,
+    /// Akışın ait olduğu parça (FALLBACK ise farklı); yalnızca şifre çözmede kullanılır.
+    pub stream_track_id: u64,
+    pub url: String,
+    pub format_hint: String,
+    pub used_fallback: Option<bool>,
+    pub duration_sec: f64,
+}
+
+fn publish_source_badge(
+    diagnostics: &Mutex<AudioDiagnostics>,
+    revision: &AtomicU64,
+    source: &SourceInfo,
+    format: SampleFormat,
+) {
+    if let Ok(mut diag) = diagnostics.lock()
+        && diag.sample_rate > 0
+    {
+        let badge = AudioEngine::compose_badge(
+            Some(source),
+            diag.sample_rate,
+            &sample_format_label(format),
+        );
+        if diag.badge != badge {
+            diag.badge = badge;
+            revision.fetch_add(1, Ordering::Release);
+        }
     }
 }
 
@@ -2378,15 +2687,24 @@ fn push_frames(
     let Ok(mut rb) = ring.lock() else {
         return PushOutcome::TrackChanged;
     };
-    if rb.track_generation != generation {
+    if !rb.owns(generation) {
         return PushOutcome::TrackChanged;
     }
     if rb.buffer_sample_rate != rate {
         return PushOutcome::StaleRate;
     }
+    let rb = &mut *rb;
+    let samples = if rb.track_generation == generation {
+        &mut rb.samples
+    } else {
+        match rb.next.as_mut() {
+            Some(next) => &mut next.samples,
+            None => return PushOutcome::TrackChanged,
+        }
+    };
     for &(l, r) in frames {
-        rb.samples.push_back(l);
-        rb.samples.push_back(r);
+        samples.push_back(l);
+        samples.push_back(r);
     }
     PushOutcome::Pushed
 }
@@ -2395,11 +2713,15 @@ fn push_frames(
 /// çıkış hızı değişimi) parça bitmiş sayılmaz; aksi hâlde boş tampon parçayı sonlandırırdı.
 /// `has_seek` her yerde halka kilidi altında ayarlandığından bu kontrol yarışsızdır.
 fn mark_decoding_finished(ring: &Mutex<RingBufferState>, generation: u64, has_seek: &AtomicBool) {
-    if let Ok(mut rb) = ring.lock()
-        && rb.track_generation == generation
-        && !has_seek.load(Ordering::SeqCst)
-    {
-        rb.decoding_finished = true;
+    let Ok(mut rb) = ring.lock() else {
+        return;
+    };
+    if rb.track_generation == generation {
+        if !has_seek.load(Ordering::SeqCst) {
+            rb.decoding_finished = true;
+        }
+    } else if let Some(next) = rb.next.as_mut().filter(|n| n.generation == generation) {
+        next.decoding_finished = true;
     }
 }
 
@@ -2433,6 +2755,9 @@ fn retarget_ring(
         has_seek.store(true, Ordering::SeqCst);
     }
 
+    // Eski hızda hazırlanan parça kullanılamaz; gerekirse yeniden istenir.
+    rb.next = None;
+
     rb.played_frames = rescale_frames(rb.played_frames, old_sr, new_sr);
     rb.total_frames = rescale_frames(rb.total_frames, old_sr, new_sr);
     rb.buffer_sample_rate = new_sr;
@@ -2454,9 +2779,12 @@ mod tests {
         ConfigRange, LinuxBitDepth, LinuxSampleRate, OutputRequestStatus, output_request_status,
         pick_output_format,
     };
+    use super::{DecoderHandles, ErrorReporter, StreamSource, TrackTransition, spawn_decoder};
     use super::{curate_output_devices, parse_asound_cards};
     use std::io::{Cursor, Read, Write};
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
     use symphonia::core::io::MediaSourceStream;
@@ -2524,6 +2852,298 @@ mod tests {
         assert!(!playing.load(Ordering::SeqCst));
     }
 
+    // ---------------------------------------------------------- kesintisiz geçiş
+
+    const BLOCKS: u8 = 3;
+    const TRACK_FRAMES: usize = BLOCKS as usize * FLAC_BLOCK;
+
+    /// Hiçbir karesi sıfır olmayan iki farklı parça: araya giren sessizlik görünür.
+    fn first_sample(i: usize) -> i16 {
+        (i % 997) as i16 + 1
+    }
+
+    fn second_sample(i: usize) -> i16 {
+        -((i % 991) as i16) - 1
+    }
+
+    fn expected_frames(sample: fn(usize) -> i16) -> impl Iterator<Item = (f32, f32)> {
+        (0..TRACK_FRAMES).map(move |i| {
+            let value = sample(i) as f32 / 32_768.0;
+            (value, value)
+        })
+    }
+
+    /// Deezer şeması: her üçüncü 2048 baytlık blok Blowfish-CBC ile şifrelidir.
+    fn encrypt_like_deezer(mut data: Vec<u8>, track_id: u64) -> Vec<u8> {
+        use cbc::cipher::{BlockEncryptMut, KeyIvInit, block_padding::NoPadding};
+        let key = super::derive_deezer_blowfish_key(track_id);
+        for (index, chunk) in data.chunks_mut(2048).enumerate() {
+            if index % 3 == 0 && chunk.len() == 2048 {
+                cbc::Encryptor::<blowfish::Blowfish>::new_from_slices(
+                    &key,
+                    &[0, 1, 2, 3, 4, 5, 6, 7],
+                )
+                .unwrap()
+                .encrypt_padded_mut::<NoPadding>(chunk, 2048)
+                .unwrap();
+            }
+        }
+        data
+    }
+
+    fn serve_body(body: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/track", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let _ = socket.read(&mut [0u8; 4096]);
+            let _ = write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(&body);
+        });
+        url
+    }
+
+    fn flac_stream(track_id: u64, sample: fn(usize) -> i16) -> StreamSource {
+        StreamSource {
+            track_id,
+            stream_track_id: track_id,
+            url: serve_body(encrypt_like_deezer(
+                flac_with(BLOCKS, BLOCKS, sample),
+                track_id,
+            )),
+            format_hint: "FLAC".to_string(),
+            used_fallback: None,
+            duration_sec: 0.0,
+        }
+    }
+
+    fn handles(ring: &Arc<Mutex<RingBufferState>>) -> DecoderHandles {
+        DecoderHandles {
+            ring: Arc::clone(ring),
+            is_playing: Arc::new(AtomicBool::new(false)),
+            stop_signal: Arc::new(AtomicBool::new(false)),
+            has_seek: Arc::new(AtomicBool::new(false)),
+            seek_target_ms: Arc::new(AtomicU64::new(0)),
+            diagnostics: Arc::new(Mutex::new(AudioDiagnostics::default())),
+            diagnostics_revision: Arc::new(AtomicU64::new(0)),
+            errors: ErrorReporter::default(),
+        }
+    }
+
+    fn wait_for(
+        ring: &Mutex<RingBufferState>,
+        what: &str,
+        done: impl Fn(&RingBufferState) -> bool,
+    ) {
+        let started = Instant::now();
+        while !done(&ring.lock().unwrap()) {
+            assert!(started.elapsed() < Duration::from_secs(10), "{what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// İki parçayı gerçek indirme + şifre çözme + FLAC çözme yolundan geçirir ve
+    /// ses geri çağırması gibi `chunk` karelik dilimlerle tüketir.
+    /// `(kareler, geçişin olduğu kare dizini, geçiş)`
+    fn play_two_tracks(
+        output_rate: u32,
+        chunk: usize,
+    ) -> (Vec<(f32, f32)>, usize, TrackTransition) {
+        let ring = Arc::new(Mutex::new(RingBufferState::new(output_rate)));
+        let first = {
+            let mut rb = ring.lock().unwrap();
+            rb.active_track_id = 1;
+            rb.loading = true;
+            rb.decoding_finished = false;
+            rb.track_generation = rb.new_generation();
+            rb.track_generation
+        };
+        spawn_decoder(handles(&ring), first, flac_stream(1, first_sample));
+        wait_for(&ring, "ilk parça", |rb| rb.decoding_finished);
+        let buffered_first = ring.lock().unwrap().samples.len();
+
+        let second = ring.lock().unwrap().stage(2, 0.0).unwrap();
+        spawn_decoder(handles(&ring), second, flac_stream(2, second_sample));
+        wait_for(&ring, "sıradaki parça", |rb| {
+            rb.next.as_ref().is_some_and(|next| next.decoding_finished)
+        });
+        {
+            // Hazırlık çalan parçaya dokunmaz.
+            let rb = ring.lock().unwrap();
+            assert_eq!(rb.samples.len(), buffered_first);
+            assert_eq!(rb.active_track_id, 1);
+            assert_eq!(rb.transition, None);
+        }
+
+        let mut out = Vec::new();
+        let mut boundary = None;
+        'playback: loop {
+            let mut rb = ring.lock().unwrap();
+            for _ in 0..chunk {
+                let Some(frame) = rb.next_frame(false) else {
+                    break 'playback;
+                };
+                if let Some(transition) = rb.transition.take() {
+                    assert!(boundary.is_none(), "tek geçiş olmalı");
+                    assert_eq!(rb.played_frames, 1, "konum yeni parçada baştan sayılır");
+                    boundary = Some((out.len(), transition));
+                }
+                out.push(frame);
+            }
+        }
+        let mut rb = ring.lock().unwrap();
+        assert_eq!(rb.active_track_id, 2);
+        assert!(rb.decoding_finished && rb.next.is_none());
+        // Uzunluk aşağı, yeniden örnekleyici yukarı yuvarlar: en çok bir kare.
+        assert!(rb.played_frames.abs_diff(rb.total_frames) <= 1);
+        // Parça sonunda bekleyen çözücü çıksın.
+        rb.discard_track(&AtomicBool::new(false));
+        let (index, transition) = boundary.expect("geçiş olmadı");
+        (out, index, transition)
+    }
+
+    #[test]
+    fn consecutive_tracks_hand_off_with_no_dropped_or_inserted_frames() {
+        // Dilim boyları: sınırı ortadan bölen, tam denk gelen ve tek kare.
+        for chunk in [1000, TRACK_FRAMES, 1] {
+            let (out, boundary, transition) = play_two_tracks(44_100, chunk);
+            let expected: Vec<_> = expected_frames(first_sample)
+                .chain(expected_frames(second_sample))
+                .collect();
+            assert_eq!(out.len(), expected.len(), "dilim {chunk}");
+            assert!(out == expected, "örnekler birebir değil (dilim {chunk})");
+            assert_eq!(boundary, TRACK_FRAMES, "geçiş ilk yeni karede bildirilir");
+            assert_eq!(
+                transition,
+                TrackTransition {
+                    from_track_id: 1,
+                    to_track_id: 2
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn handoff_stays_gapless_when_resampling_to_the_output_rate() {
+        let (out, boundary, _) = play_two_tracks(48_000, 512);
+        let per_track = (TRACK_FRAMES * 48_000).div_ceil(44_100);
+        assert_eq!(out.len(), per_track * 2);
+        assert_eq!(boundary, per_track);
+        // Sınırda sessizlik yok: iki yanda kaynak işaretleri korunur.
+        assert!(out[boundary - 64..boundary].iter().all(|f| f.0 > 0.0));
+        assert!(out[boundary..boundary + 64].iter().all(|f| f.0 < 0.0));
+    }
+
+    /// Çalan parçada 4 kare, hazırlanan parçada 4 kare olan tampon.
+    fn ring_with_staged() -> (Mutex<RingBufferState>, u64, u64) {
+        let mut rb = RingBufferState::new(48_000);
+        rb.active_track_id = 1;
+        rb.decoding_finished = false;
+        rb.track_generation = rb.new_generation();
+        let current = rb.track_generation;
+        let staged = rb.stage(2, 3.0).unwrap();
+        let ring = Mutex::new(rb);
+        for generation in [current, staged] {
+            assert_eq!(
+                push_frames(&ring, generation, 48_000, &[(0.5, 0.5); 4]),
+                PushOutcome::Pushed
+            );
+        }
+        (ring, current, staged)
+    }
+
+    fn drain(rb: &mut RingBufferState, seek_pending: bool) -> usize {
+        std::iter::from_fn(|| rb.next_frame(seek_pending)).count()
+    }
+
+    #[test]
+    fn handoff_waits_for_the_real_end_of_the_current_track() {
+        let (ring, current, staged) = ring_with_staged();
+        let has_seek = AtomicBool::new(false);
+        // Çalan parça hâlâ çözülüyor: boşalan tampon geçiş değildir.
+        assert_eq!(drain(&mut ring.lock().unwrap(), false), 4);
+        assert_eq!(ring.lock().unwrap().active_track_id, 1);
+
+        mark_decoding_finished(&ring, current, &has_seek);
+        // Bekleyen seek de geçişi engeller.
+        assert_eq!(drain(&mut ring.lock().unwrap(), true), 0);
+        assert_eq!(drain(&mut ring.lock().unwrap(), false), 4);
+        let rb = ring.lock().unwrap();
+        assert_eq!(rb.active_track_id, 2);
+        assert_eq!(rb.total_frames, 3 * 48_000);
+        assert_eq!(rb.track_generation, staged);
+        assert!(!rb.owns(current), "eski çözücü çıkmalı");
+        drop(rb);
+        assert_eq!(
+            push_frames(&ring, current, 48_000, &[(0.1, 0.1)]),
+            PushOutcome::TrackChanged
+        );
+    }
+
+    #[test]
+    fn an_unready_or_cancelled_next_track_is_never_played() {
+        let has_seek = AtomicBool::new(false);
+        // Henüz sesi yok: olağan parça sonu.
+        let (ring, current, staged) = ring_with_staged();
+        ring.lock().unwrap().next.as_mut().unwrap().samples.clear();
+        mark_decoding_finished(&ring, current, &has_seek);
+        assert_eq!(drain(&mut ring.lock().unwrap(), false), 4);
+        assert_eq!(ring.lock().unwrap().active_track_id, 1);
+        assert!(ring.lock().unwrap().is_staged(staged));
+
+        // İptal edilen, durdurulan ya da hızı değişen hazırlık atılır.
+        let cancel: [fn(&mut RingBufferState); 3] = [
+            |rb| rb.next = None,
+            |rb| rb.discard_track(&AtomicBool::new(false)),
+            |rb| {
+                let seek = AtomicBool::new(false);
+                retarget_ring(rb, 96_000, &seek, &AtomicU64::new(0));
+            },
+        ];
+        for cancel in cancel {
+            let (ring, _, staged) = ring_with_staged();
+            cancel(&mut ring.lock().unwrap());
+            assert!(!ring.lock().unwrap().owns(staged));
+            assert_eq!(
+                push_frames(&ring, staged, 48_000, &[(0.9, 0.9)]),
+                PushOutcome::TrackChanged,
+                "eski çözücü yazamaz"
+            );
+            let mut rb = ring.lock().unwrap();
+            rb.decoding_finished = true;
+            drain(&mut rb, false);
+            assert_ne!(rb.active_track_id, 2);
+            assert_eq!(rb.transition, None);
+        }
+    }
+
+    #[test]
+    fn a_failed_next_track_leaves_the_current_one_playing() {
+        let (ring, current, staged) = ring_with_staged();
+        let is_playing = AtomicBool::new(true);
+        let mut rb = ring.lock().unwrap();
+        assert!(rb.drop_staged(staged));
+        assert!(!rb.drop_staged(current), "çalan parça hazırlık sayılmaz");
+        assert!(!rb.failed && is_playing.load(Ordering::SeqCst));
+        assert_eq!(rb.samples.len(), 8);
+    }
+
+    #[test]
+    fn nothing_is_staged_while_the_current_track_is_loading_or_failed() {
+        let mut rb = RingBufferState::new(48_000);
+        assert_eq!(rb.stage(2, 1.0), None, "çalan parça yok");
+        rb.active_track_id = 1;
+        rb.loading = true;
+        assert_eq!(rb.stage(2, 1.0), None);
+        rb.loading = false;
+        rb.failed = true;
+        assert_eq!(rb.stage(2, 1.0), None);
+    }
+
     #[test]
     fn device_errors_are_fatal_when_disconnected_or_repeated() {
         let backend = cpal::StreamError::BackendSpecific {
@@ -2559,6 +3179,19 @@ mod tests {
 
     /// Sıkıştırmasız (verbatim) alt çerçeveli, geçerli bir 16-bit stereo FLAC üretir.
     fn test_flac(declared_blocks: u8, written_blocks: u8) -> Vec<u8> {
+        flac_with(declared_blocks, written_blocks, |i| {
+            (i % FLAC_BLOCK % 100) as i16 * 100
+        })
+    }
+
+    const FLAC_BLOCK: usize = 4096;
+
+    /// 44,1 kHz / 16 bit stereo FLAC; `sample(i)` dosyanın `i`. karesidir (iki kanal aynı).
+    fn flac_with(
+        declared_blocks: u8,
+        written_blocks: u8,
+        sample: impl Fn(usize) -> i16,
+    ) -> Vec<u8> {
         const BLOCK: u16 = 4096;
         fn crc(data: &[u8], width: u32, poly: u32) -> u32 {
             let mut crc = 0u32;
@@ -2588,8 +3221,9 @@ mod tests {
             frame.push(crc(&frame, 8, 0x07) as u8);
             for _channel in 0..2 {
                 frame.push(0x02);
-                for i in 0..BLOCK {
-                    frame.extend_from_slice(&((i % 100) as i16 * 100).to_be_bytes());
+                for i in 0..BLOCK as usize {
+                    let index = number as usize * BLOCK as usize + i;
+                    frame.extend_from_slice(&sample(index).to_be_bytes());
                 }
             }
             let footer = crc(&frame, 16, 0x8005) as u16;
@@ -2956,8 +3590,6 @@ mod tests {
         let client = build_stream_client(STALL, STALL).unwrap();
         assert_eq!(download_stream(&client, &url, || true), Ok(None));
     }
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     fn ring_mid_track(sr: u32, played_secs: u64, buffered_secs: u64) -> RingBufferState {
         let mut rb = RingBufferState::new(sr);
