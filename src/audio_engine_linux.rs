@@ -3,8 +3,12 @@ use std::io::{Cursor, Read};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::output_recovery::{
+    Action, DeviceTarget, Presence, StreamState, Supervisor, card_presence, pcm_card_id,
+    resolve_device,
+};
 use biquad::{Biquad, Coefficients, DirectForm1, Q_BUTTERWORTH_F32, ToHertz, Type};
 use blowfish::Blowfish;
 use cbc::cipher::{BlockDecryptMut, KeyIvInit};
@@ -159,11 +163,35 @@ pub fn parse_asound_cards(text: &str) -> Vec<AlsaCard> {
         .collect()
 }
 
-/// PCM adındaki `CARD=` değeri (ör. "front:CARD=PCH,DEV=0" → "PCH").
-fn pcm_card_id(name: &str) -> Option<&str> {
-    let start = name.find("CARD=")? + "CARD=".len();
-    let rest = &name[start..];
-    Some(rest.split(',').next().unwrap_or(rest))
+/// cpal bir aygıtı listelemek için açar; meşgul olanı (çaldığımız DAC ya da
+/// PipeWire'ın tuttuğu kart) atlar. Kartı hâlâ takılı olan, daha önce görülmüş
+/// PCM adları bu yüzden listede tutulur.
+fn merge_device_names(known: &[String], fresh: &[String], cards: &[AlsaCard]) -> Vec<String> {
+    let mut merged: Vec<String> = known
+        .iter()
+        .filter(|name| {
+            fresh.contains(name)
+                || pcm_card_id(name).is_some_and(|id| cards.iter().any(|card| card.id == id))
+        })
+        .cloned()
+        .collect();
+    for name in fresh {
+        if !merged.contains(name) {
+            merged.push(name.clone());
+        }
+    }
+    merged
+}
+
+fn read_asound_cards() -> Option<Vec<AlsaCard>> {
+    std::fs::read_to_string("/proc/asound/cards")
+        .ok()
+        .map(|text| parse_asound_cards(&text))
+}
+
+/// Takılı kart kimlikleri. Aygıt açmadan okunur; yoklama için yeterince hafiftir.
+fn present_card_ids() -> Option<Vec<String>> {
+    read_asound_cards().map(|cards| cards.into_iter().map(|card| card.id).collect())
 }
 
 /// Ham ALSA aygıt listesini kullanıcıya uygun hale getirir:
@@ -241,6 +269,8 @@ pub struct AudioDiagnostics {
     pub active_mode: OutputShareMode,
     pub exclusive_verified: bool,
     pub eq_active: bool,
+    /// Takılı ses kartları her değiştiğinde artar; arayüz aygıt listesini yeniler.
+    pub device_generation: u64,
 }
 
 impl Default for AudioDiagnostics {
@@ -258,6 +288,7 @@ impl Default for AudioDiagnostics {
             active_mode: OutputShareMode::Shared,
             exclusive_verified: false,
             eq_active: false,
+            device_generation: 0,
         }
     }
 }
@@ -664,11 +695,16 @@ struct OutputSlot {
     epoch: u64,
     active: Option<ActiveOutput>,
     epoch_counter: u64,
+    /// Açık akış kurulurken kullanılan hız ve bit derinliği tercihi.
+    format_request: Option<(LinuxSampleRate, LinuxBitDepth)>,
+    /// `stream` kapatılmak istendiğinde işaretlenir (bkz. `CLOSING_ERROR_LIMIT`).
+    closing: Arc<AtomicBool>,
 }
 
 struct OpenedStream {
     stream: cpal::Stream,
     epoch: u64,
+    closing: Arc<AtomicBool>,
 }
 
 /// Uygulamaya iletilen motor hatası. Parçayla ilgisizse `track_id` 0'dır.
@@ -706,6 +742,14 @@ const MAX_CONSECUTIVE_STREAM_ERRORS: u32 = 20;
 /// cpal'in ALSA döngüsü hatadan hemen sonra yeniden dener; işlemciyi tüketmesin.
 const STREAM_ERROR_BACKOFF: Duration = Duration::from_millis(10);
 const STREAM_CLOSE_TIMEOUT: Duration = Duration::from_millis(750);
+/// cpal 0.15'te ALSA yazma hatası (ör. çıkarılan USB DAC), kapatma isteğine hiç
+/// bakmayan bir döngüde yinelenir. Kapatılan akış bu kadar hata daha üretirse iş
+/// parçacığı sonlandırılır; yoksa PCM açık kalır ve yeniden takılan aygıt başka
+/// bir kart adı alabilir. Süre `STREAM_CLOSE_TIMEOUT`'tan kısadır.
+const CLOSING_ERROR_LIMIT: u32 = 40;
+/// Bu süre boyunca veri istemeyen akış, hata bildirmese de ölü sayılır. Akış
+/// duraklatmada da sessizlik yazdığından sağlıklıyken hiç susmaz.
+const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn stream_error_is_fatal(err: &cpal::StreamError, consecutive: u32) -> bool {
     matches!(err, cpal::StreamError::DeviceNotAvailable)
@@ -720,7 +764,9 @@ unsafe impl Send for RetiredStream {}
 impl RetiredStream {
     fn close(self) {
         let _ = self.0.pause();
-        drop(self.0);
+        // İş parçacığı `CLOSING_ERROR_LIMIT` ile sonlandırıldıysa cpal'in `Drop`'u
+        // panikler; akışın alanları (PCM dahil) yine de bırakılır.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.0)));
     }
 }
 
@@ -742,6 +788,11 @@ pub struct AudioEngine {
     output_sample_rate: Arc<AtomicU32>,
     share_mode: Mutex<OutputShareMode>,
     selected_device: Mutex<Option<String>>,
+    /// Tak-çıkar kurtarma durumu. `output` kilidinden önce alınır.
+    recovery: Mutex<Supervisor>,
+    /// Ses geri çağırmasının son çalışması (`started_at`'ten beri ms).
+    heartbeat_ms: Arc<AtomicU64>,
+    started_at: Instant,
     preferred_sample_rate: Mutex<LinuxSampleRate>,
     preferred_bit_depth: Mutex<LinuxBitDepth>,
     /// Akışı ve etkin biçimi tutar; yeniden kurulumlar bu kilitle sıraya girer.
@@ -792,6 +843,9 @@ impl AudioEngine {
             output_sample_rate,
             share_mode: Mutex::new(mode),
             selected_device: Mutex::new(preferred_device),
+            recovery: Mutex::new(Supervisor::default()),
+            heartbeat_ms: Arc::new(AtomicU64::new(0)),
+            started_at: Instant::now(),
             preferred_sample_rate: Mutex::new(LinuxSampleRate::Auto),
             preferred_bit_depth: Mutex::new(LinuxBitDepth::Auto),
             output: Mutex::new(OutputSlot::default()),
@@ -874,13 +928,50 @@ impl AudioEngine {
         (stream_cfg, chosen_format)
     }
 
+    fn selected_device_name(&self) -> Option<String> {
+        self.selected_device.lock().ok().and_then(|d| d.clone())
+    }
+
+    /// Seçili aygıtı, takılı değilse ya da açılamıyorsa sistem varsayılanını açar.
     fn rebuild_current_stream(&self) -> Result<(), String> {
+        let preferred = self.selected_device_name();
+        let cards = present_card_ids();
+        let presence = preferred.as_deref().map_or(Presence::Unknown, |name| {
+            card_presence(name, cards.as_deref())
+        });
+        match resolve_device(preferred.as_deref(), presence) {
+            DeviceTarget::Preferred(name) => {
+                let Err(error) = self.rebuild_with(Some(name), false) else {
+                    return Ok(());
+                };
+                // Yalnızca yeni biçim açılamadıysa aygıtın önceki akışı geri
+                // yüklenmiştir; o durumda varsayılana geçilmez.
+                if self.is_streaming_to(name) {
+                    return Err(error);
+                }
+                eprintln!("[AudioEngine Linux] {name} açılamadı: {error}");
+                self.rebuild_with(None, true)
+            }
+            DeviceTarget::Default => self.rebuild_with(None, true),
+        }
+    }
+
+    fn is_streaming_to(&self, name: &str) -> bool {
+        self.output.lock().is_ok_and(|slot| {
+            slot.stream.is_some()
+                && self.failed_stream_epoch.load(Ordering::SeqCst) != slot.epoch
+                && slot.active.as_ref().is_some_and(|a| a.device_name == name)
+        })
+    }
+
+    /// `device == None` sistem varsayılanıdır. `fallback` kapalıyken adı verilen
+    /// aygıt bulunamazsa açık akışa dokunulmadan hata döner.
+    fn rebuild_with(&self, device: Option<&str>, fallback: bool) -> Result<(), String> {
         let mode = self
             .share_mode
             .lock()
             .map(|m| *m)
             .unwrap_or(OutputShareMode::Shared);
-        let preferred_device = self.selected_device.lock().ok().and_then(|d| d.clone());
         let pref_sr = self
             .preferred_sample_rate
             .lock()
@@ -892,13 +983,14 @@ impl AudioEngine {
             .map(|b| *b)
             .unwrap_or(LinuxBitDepth::Auto);
 
-        self.rebuild_stream(mode, preferred_device, pref_sr, pref_bits)
+        self.rebuild_stream(mode, device, fallback, pref_sr, pref_bits)
     }
 
     fn rebuild_stream(
         &self,
         mode: OutputShareMode,
-        preferred_device: Option<String>,
+        wanted: Option<&str>,
+        fallback: bool,
         pref_sr: LinuxSampleRate,
         pref_bits: LinuxBitDepth,
     ) -> Result<(), String> {
@@ -908,9 +1000,26 @@ impl AudioEngine {
             .lock()
             .map_err(|_| "Ses çıkışı durumu kilitlenemedi".to_string())?;
 
+        let healthy =
+            slot.stream.is_some() && self.failed_stream_epoch.load(Ordering::SeqCst) != slot.epoch;
+        let holds_wanted = slot.stream.is_some()
+            && wanted.is_some()
+            && slot.active.as_ref().map(|a| a.device_name.as_str()) == wanted;
+        if holds_wanted && wanted.and_then(pcm_card_id).is_some() {
+            if healthy
+                && slot.format_request == Some((pref_sr, pref_bits))
+                && let Some(active) = &slot.active
+            {
+                self.publish_output_diagnostics(active, mode);
+                return Ok(());
+            }
+            // Açık tuttuğumuz donanım PCM'i listede görünmez; önce bırakılmalı.
+            Self::close_stream(&mut slot);
+        }
+
         // Buraya kadar olan hatalarda eski akış hiç kapatılmadan çalmaya devam eder.
         let host = cpal::default_host();
-        let device = Self::find_output_device(&host, preferred_device.as_deref(), true)
+        let device = Self::find_output_device(&host, wanted, fallback)
             .ok_or_else(|| "Linux ses çıkış aygıtı bulunamadı".to_string())?;
         let device_name = device
             .name()
@@ -926,9 +1035,9 @@ impl AudioEngine {
             sample_format,
         };
 
-        let current_failed = self.failed_stream_epoch.load(Ordering::SeqCst) == slot.epoch;
-        if slot.stream.is_some() && !current_failed && slot.active.as_ref() == Some(&target) {
+        if healthy && slot.stream.is_some() && slot.active.as_ref() == Some(&target) {
             // Aygıt ve biçim aynı: akışı yeniden açmak yalnızca boşluk yaratır.
+            slot.format_request = Some((pref_sr, pref_bits));
             self.publish_output_diagnostics(&target, mode);
             return Ok(());
         }
@@ -936,9 +1045,11 @@ impl AudioEngine {
         // Doğrudan ALSA donanım aygıtları aynı anda tek akışa izin verir (EBUSY);
         // yenisini açmadan önce eskisini temiz biçimde kapat.
         Self::close_stream(&mut slot);
+        let previous_request = slot.format_request;
 
         let open_err = match self.open_stream(&mut slot, &device, &target) {
             Ok(opened) => {
+                slot.format_request = Some((pref_sr, pref_bits));
                 self.commit_output(&mut slot, opened, target, mode);
                 return Ok(());
             }
@@ -953,6 +1064,7 @@ impl AudioEngine {
             match self.open_stream(&mut slot, &prev_device, &prev) {
                 Ok(opened) => {
                     let restored_sr = prev.config.sample_rate.0;
+                    slot.format_request = previous_request;
                     self.commit_output(&mut slot, opened, prev, mode);
                     return Err(format!(
                         "{open_err}; önceki çıkış ({} Hz) geri yüklendi",
@@ -1000,6 +1112,7 @@ impl AudioEngine {
         let Some(stream) = slot.stream.take() else {
             return;
         };
+        slot.closing.store(true, Ordering::SeqCst);
         let retired = RetiredStream(stream);
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         thread::spawn(move || {
@@ -1011,21 +1124,103 @@ impl AudioEngine {
         }
     }
 
-    /// Köprü döngüsünden düzenli çağrılır: ölümcül hata veren akışı kapatır.
+    /// Köprü döngüsünden düzenli çağrılır: ölen akışı kapatır, gerekirse yeni
+    /// akış açar ve tercih edilen aygıt geri gelince ona döner. Kararlar
+    /// [`Supervisor`] içindedir. Parça konumu, çalma/duraklatma durumu, ses
+    /// düzeyi, EQ ve uzamsal ayarlar akıştan bağımsız olduğundan korunur.
     /// (cpal hata geri çağırması kendi akışını kapatamaz.)
     pub fn service_output(&self) {
-        let failed = self.failed_stream_epoch.load(Ordering::SeqCst);
-        if failed == 0 {
-            return;
-        }
-        let Ok(mut slot) = self.output.try_lock() else {
+        let Ok(mut recovery) = self.recovery.try_lock() else {
             return;
         };
-        if slot.stream.is_some() && slot.epoch == failed {
-            Self::close_stream(&mut slot);
-            slot.active = None;
-            self.publish_output_failure("Ses aygıtı yanıt vermiyor");
+        let now = Instant::now();
+        if recovery.poll_due(now)
+            && recovery.update_cards(now, present_card_ids())
+            && let Ok(mut diag) = self.diagnostics.lock()
+        {
+            diag.device_generation += 1;
+            self.diagnostics_revision.fetch_add(1, Ordering::Release);
         }
+
+        let preferred = self.selected_device_name();
+        let stream = {
+            let Ok(mut slot) = self.output.try_lock() else {
+                return;
+            };
+            if slot.stream.is_some()
+                && let Some(reason) = self.stream_loss_reason(&slot, recovery.cards())
+            {
+                eprintln!("[AudioEngine Linux] Ses çıkışı yeniden kurulacak: {reason}");
+                Self::close_stream(&mut slot);
+                // Ölen aygıta "önceki çıkış" olarak geri dönülmez.
+                slot.active = None;
+                self.active_stream_epoch.store(0, Ordering::Release);
+                self.publish_output_failure(reason);
+                recovery.stream_lost(now);
+            }
+            match &slot.active {
+                Some(active) if slot.stream.is_some() => StreamState::Open {
+                    on_preferred: preferred.as_deref() == Some(active.device_name.as_str()),
+                },
+                _ => StreamState::Closed,
+            }
+        };
+
+        let presence = preferred
+            .as_deref()
+            .map(|name| card_presence(name, recovery.cards()));
+        match recovery.next_action(now, stream, presence) {
+            Action::Wait => {}
+            Action::Reopen => {
+                let result = self.rebuild_current_stream();
+                if let Err(error) = &result {
+                    eprintln!("[AudioEngine Linux] Ses çıkışı açılamadı: {error}");
+                }
+                if recovery.reopen_finished(Instant::now(), result.is_ok()) {
+                    self.report_error(NO_OUTPUT_MESSAGE.to_string());
+                }
+            }
+            Action::SwitchToPreferred => {
+                let switched = self.rebuild_with(preferred.as_deref(), false).is_ok();
+                recovery.switch_finished(Instant::now(), switched);
+            }
+            Action::ReleaseFallback => {
+                eprintln!(
+                    "[AudioEngine Linux] Seçili aygıt meşgul; boşalması için yedek akış kapatılıyor."
+                );
+                if let Ok(mut slot) = self.output.lock() {
+                    Self::close_stream(&mut slot);
+                    slot.active = None;
+                    self.active_stream_epoch.store(0, Ordering::Release);
+                    self.publish_output_failure("Seçili aygıtın boşalması bekleniyor");
+                }
+            }
+            Action::ReclaimPreferred => {
+                let opened = self.rebuild_with(preferred.as_deref(), false).is_ok();
+                recovery.reclaim_finished(opened);
+            }
+        }
+    }
+
+    /// Açık akışın neden ölü sayılması gerektiği; sağlıklıysa `None`.
+    fn stream_loss_reason(
+        &self,
+        slot: &OutputSlot,
+        cards: Option<&[String]>,
+    ) -> Option<&'static str> {
+        if self.failed_stream_epoch.load(Ordering::SeqCst) == slot.epoch {
+            return Some("Ses aygıtı yanıt vermiyor");
+        }
+        let active = slot.active.as_ref()?;
+        // Önbellekteki liste, az önce takılıp seçilen bir kartı henüz içermeyebilir.
+        if card_presence(&active.device_name, cards) == Presence::Absent
+            && card_presence(&active.device_name, present_card_ids().as_deref()) == Presence::Absent
+        {
+            return Some("Ses aygıtı çıkarıldı");
+        }
+        let silent_ms = (self.started_at.elapsed().as_millis() as u64)
+            .saturating_sub(self.heartbeat_ms.load(Ordering::Relaxed));
+        (silent_ms > STREAM_STALL_TIMEOUT.as_millis() as u64).then_some("Ses akışı veri istemiyor")
     }
 
     /// Akışı kurar ve başlatır. Dönemi henüz etkin olmadığından geri çağırması
@@ -1040,23 +1235,48 @@ impl AudioEngine {
         let epoch = slot.epoch_counter;
         let config = &target.config;
         let channels = config.channels as usize;
+        let closing = Arc::new(AtomicBool::new(false));
         let stream = match target.sample_format {
-            SampleFormat::I8 => self.build_typed_stream::<i8>(device, config, channels, epoch)?,
-            SampleFormat::I16 => self.build_typed_stream::<i16>(device, config, channels, epoch)?,
-            SampleFormat::I32 => self.build_typed_stream::<i32>(device, config, channels, epoch)?,
-            SampleFormat::I64 => self.build_typed_stream::<i64>(device, config, channels, epoch)?,
-            SampleFormat::U8 => self.build_typed_stream::<u8>(device, config, channels, epoch)?,
-            SampleFormat::U16 => self.build_typed_stream::<u16>(device, config, channels, epoch)?,
-            SampleFormat::U32 => self.build_typed_stream::<u32>(device, config, channels, epoch)?,
-            SampleFormat::U64 => self.build_typed_stream::<u64>(device, config, channels, epoch)?,
-            SampleFormat::F32 => self.build_typed_stream::<f32>(device, config, channels, epoch)?,
-            SampleFormat::F64 => self.build_typed_stream::<f64>(device, config, channels, epoch)?,
+            SampleFormat::I8 => {
+                self.build_typed_stream::<i8>(device, config, channels, epoch, &closing)?
+            }
+            SampleFormat::I16 => {
+                self.build_typed_stream::<i16>(device, config, channels, epoch, &closing)?
+            }
+            SampleFormat::I32 => {
+                self.build_typed_stream::<i32>(device, config, channels, epoch, &closing)?
+            }
+            SampleFormat::I64 => {
+                self.build_typed_stream::<i64>(device, config, channels, epoch, &closing)?
+            }
+            SampleFormat::U8 => {
+                self.build_typed_stream::<u8>(device, config, channels, epoch, &closing)?
+            }
+            SampleFormat::U16 => {
+                self.build_typed_stream::<u16>(device, config, channels, epoch, &closing)?
+            }
+            SampleFormat::U32 => {
+                self.build_typed_stream::<u32>(device, config, channels, epoch, &closing)?
+            }
+            SampleFormat::U64 => {
+                self.build_typed_stream::<u64>(device, config, channels, epoch, &closing)?
+            }
+            SampleFormat::F32 => {
+                self.build_typed_stream::<f32>(device, config, channels, epoch, &closing)?
+            }
+            SampleFormat::F64 => {
+                self.build_typed_stream::<f64>(device, config, channels, epoch, &closing)?
+            }
             other => return Err(format!("Desteklenmeyen örnek biçimi: {other}")),
         };
         stream
             .play()
             .map_err(|e| format!("Ses akışı başlatılamadı: {e}"))?;
-        Ok(OpenedStream { stream, epoch })
+        Ok(OpenedStream {
+            stream,
+            epoch,
+            closing,
+        })
     }
 
     /// Doğrulanmış akışı etkinleştirir; hız, DSP ve tanılama ancak burada güncellenir.
@@ -1084,8 +1304,13 @@ impl AudioEngine {
         }
 
         self.publish_output_diagnostics(&target, mode);
+        self.heartbeat_ms.store(
+            self.started_at.elapsed().as_millis() as u64,
+            Ordering::Relaxed,
+        );
         self.active_stream_epoch
             .store(opened.epoch, Ordering::Release);
+        slot.closing = opened.closing;
         slot.stream = Some(opened.stream);
         slot.epoch = opened.epoch;
         slot.active = Some(target);
@@ -1123,6 +1348,9 @@ impl AudioEngine {
 
     fn publish_output_failure(&self, message: &str) {
         if let Ok(mut diag) = self.diagnostics.lock() {
+            // Açık akış yok: artık kullanılmayan aygıtın adı gösterilmez.
+            diag.device_name = "—".to_string();
+            diag.active_device_name = "—".to_string();
             diag.sample_rate = 0;
             diag.bit_depth = 0;
             diag.format_label = String::new();
@@ -1140,6 +1368,7 @@ impl AudioEngine {
         config: &StreamConfig,
         channels: usize,
         epoch: u64,
+        closing: &Arc<AtomicBool>,
     ) -> Result<cpal::Stream, String>
     where
         T: cpal::SizedSample + cpal::FromSample<f32>,
@@ -1154,9 +1383,10 @@ impl AudioEngine {
         let data_error_streak = Arc::clone(&error_streak);
         let active_epoch_err = Arc::clone(&self.active_stream_epoch);
         let failed_epoch_err = Arc::clone(&self.failed_stream_epoch);
-        let ring_err = Arc::clone(&self.ring);
-        let playing_err = Arc::clone(&self.is_playing);
-        let errors_err = self.errors.clone();
+        let closing_err = Arc::clone(closing);
+        let mut errors_while_closing = 0u32;
+        let heartbeat_cb = Arc::clone(&self.heartbeat_ms);
+        let started_at = self.started_at;
 
         device
             .build_output_stream(
@@ -1168,6 +1398,7 @@ impl AudioEngine {
                         data.fill(T::EQUILIBRIUM);
                         return;
                     }
+                    heartbeat_cb.store(started_at.elapsed().as_millis() as u64, Ordering::Relaxed);
 
                     let playing = playing_cb.load(Ordering::Relaxed);
                     let vol = f32::from_bits(vol_cb.load(Ordering::Relaxed));
@@ -1227,6 +1458,14 @@ impl AudioEngine {
                 },
                 move |err: cpal::StreamError| {
                     thread::sleep(STREAM_ERROR_BACKOFF);
+                    if closing_err.load(Ordering::SeqCst) {
+                        errors_while_closing += 1;
+                        if errors_while_closing > CLOSING_ERROR_LIMIT {
+                            // cpal'in yazma döngüsünden çıkmanın tek yolu; panik
+                            // iletisi basmadan yalnızca bu iş parçacığını sonlandırır.
+                            std::panic::resume_unwind(Box::new("ses akışı kapatılıyor"));
+                        }
+                    }
                     // Değiştirilmiş ya da zaten ölü sayılmış akışın hataları yok sayılır.
                     if active_epoch_err.load(Ordering::SeqCst) != epoch {
                         return;
@@ -1242,15 +1481,10 @@ impl AudioEngine {
                     {
                         return;
                     }
+                    // Kurtarmayı `service_output` yapar. Çalma/duraklatma durumuna
+                    // dokunulmaz: tampon tüketilmediğinden konum olduğu yerde kalır.
                     failed_epoch_err.store(epoch, Ordering::SeqCst);
-                    let track_id = match ring_err.lock() {
-                        Ok(mut rb) => {
-                            rb.set_paused(true, &playing_err);
-                            rb.active_track_id
-                        }
-                        Err(_) => 0,
-                    };
-                    errors_err.report(track_id, format!("Ses aygıtı hatası: {err}"));
+                    eprintln!("[AudioEngine Linux] Ses aygıtı hatası: {err}");
                 },
                 None,
             )
@@ -1270,8 +1504,15 @@ impl AudioEngine {
     }
 
     pub fn set_output_device(&self, device_id: Option<String>) {
-        if let Ok(mut dev) = self.selected_device.lock() {
-            *dev = device_id;
+        {
+            let mut recovery = self
+                .recovery
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Ok(mut dev) = self.selected_device.lock() {
+                *dev = device_id;
+            }
+            recovery.preference_changed();
         }
         if let Err(err) = self.rebuild_current_stream() {
             self.report_error(format!("Çıkış aygıtı değiştirilemedi: {err}"));
@@ -1451,9 +1692,15 @@ impl AudioEngine {
             .output_devices()
             .map(|devs| devs.filter_map(|d| d.name().ok()).collect())
             .unwrap_or_default();
-        let cards = std::fs::read_to_string("/proc/asound/cards")
-            .map(|text| parse_asound_cards(&text))
-            .unwrap_or_default();
+        let cards = read_asound_cards().unwrap_or_default();
+        static KNOWN_PCMS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let names = match KNOWN_PCMS.lock() {
+            Ok(mut known) => {
+                *known = merge_device_names(&known, &names, &cards);
+                known.clone()
+            }
+            Err(_) => names,
+        };
         curate_output_devices(&names, &cards)
     }
 
@@ -1758,6 +2005,9 @@ impl AudioEngine {
         Ok(())
     }
 }
+
+/// Hızlı denemeler tükendiğinde bir kez gösterilir (`i18n.rs` anahtarı).
+const NO_OUTPUT_MESSAGE: &str = "Ses çıkışı bulunamadı; yeniden denenmeye devam edilecek.";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Yanıt başlıkları ya da sıradaki veri parçası için en uzun sessizlik süresi.
@@ -3041,6 +3291,20 @@ mod tests {
         assert_eq!(out[1].name, "USB Audio Device (USB)");
         assert_eq!(out[2].name, "Topping D10 (USB)");
         assert_eq!(out[3].name, "Bluetooth (00:1B:66:AA:BB:CC)");
+    }
+
+    #[test]
+    fn busy_devices_stay_listed_while_their_card_is_plugged_in() {
+        let cards = parse_asound_cards(REAL_CARDS);
+        let known = names(&["default", "front:CARD=PCH,DEV=0", "bluealsa:DEV=AA"]);
+        // PCH meşgul olduğu için cpal onu atladı; Bluetooth gerçekten gitti.
+        let fresh = names(&["default", "sysdefault:CARD=New"]);
+        assert_eq!(
+            super::merge_device_names(&known, &fresh, &cards),
+            names(&["default", "front:CARD=PCH,DEV=0", "sysdefault:CARD=New"])
+        );
+        // Kart çıkarılınca adı da düşer.
+        assert_eq!(super::merge_device_names(&known, &fresh, &[]), fresh);
     }
 
     #[test]
