@@ -943,6 +943,14 @@ impl NocturneApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_default_sel = self.selected_device_id.is_none();
+        // Linux'ta seçim ile gerçekte açık olan aygıt ayrışabilir (yedeğe geçiş).
+        #[cfg(target_os = "linux")]
+        let active_output =
+            (self.audio_diag.sample_rate > 0).then(|| self.audio_diag.active_device_name.clone());
+        #[cfg(target_os = "linux")]
+        let default_in_use = active_output.as_deref() == Some("default");
+        #[cfg(windows)]
+        let default_in_use = is_default_sel;
 
         ui::kit::card(ui::kit::Surface::Container, &pal)
             .p(px(16.0))
@@ -1028,7 +1036,7 @@ impl NocturneApp {
                             .px(px(7.0))
                             .py(px(3.0))
                             .rounded(px(5.0))
-                            .bg(if is_default_sel {
+                            .bg(if default_in_use {
                                 rgb(pal.accent)
                             } else {
                                 rgb(pal.bg_chip)
@@ -1036,7 +1044,7 @@ impl NocturneApp {
                             .text_size(px(9.5))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(pal.text_primary))
-                            .child(if is_default_sel {
+                            .child(if default_in_use {
                                 text(self.language, "Aktif")
                             } else {
                                 text(self.language, "Varsayılan")
@@ -1046,6 +1054,10 @@ impl NocturneApp {
             .children(self.output_devices.iter().enumerate().map(|(i, dev)| {
                 let dev_id = dev.id.clone();
                 let is_sel = self.selected_device_id.as_deref() == Some(dev.id.as_str());
+                #[cfg(target_os = "linux")]
+                let in_use = active_output.as_deref() == Some(dev.id.as_str());
+                #[cfg(windows)]
+                let in_use = is_sel;
                 let icon = if dev.name.to_ascii_lowercase().contains("headphone")
                     || dev.name.to_ascii_lowercase().contains("headset")
                     || dev.name.to_ascii_lowercase().contains("kulak")
@@ -1092,13 +1104,13 @@ impl NocturneApp {
                             .text_color(rgb(pal.text_primary))
                             .child(dev.name.clone()),
                     )
-                    .when(dev.is_default || is_sel, |row| {
+                    .when(dev.is_default || is_sel || in_use, |row| {
                         row.child(
                             div()
                                 .px(px(7.0))
                                 .py(px(3.0))
                                 .rounded(px(5.0))
-                                .bg(if is_sel {
+                                .bg(if in_use {
                                     rgb(pal.accent)
                                 } else {
                                     rgb(pal.bg_chip)
@@ -1106,8 +1118,10 @@ impl NocturneApp {
                                 .text_size(px(9.5))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(rgb(pal.text_primary))
-                                .child(if is_sel {
+                                .child(if in_use {
                                     text(self.language, "Aktif")
+                                } else if is_sel {
+                                    text(self.language, "Bekleniyor")
                                 } else {
                                     text(self.language, "Varsayılan")
                                 }),

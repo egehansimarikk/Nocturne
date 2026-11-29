@@ -13,6 +13,8 @@ mod audio_engine;
 mod linux_auth_window;
 #[cfg(target_os = "linux")]
 mod mpris_linux;
+#[cfg(target_os = "linux")]
+mod output_recovery;
 
 mod cover_cache;
 mod i18n;
@@ -1237,6 +1239,12 @@ impl NocturneApp {
                     {
                         if audio_diag.active_mode != app.audio_diag.active_mode {
                             app.sync_eq_live();
+                        }
+                        // Tak-çıkar ya da yedeğe geçiş: aygıt listesi de güncellensin.
+                        if audio_diag.device_generation != app.audio_diag.device_generation
+                            || audio_diag.active_device_name != app.audio_diag.active_device_name
+                        {
+                            Self::spawn_device_scan(app.bg_tx.clone());
                         }
                         should_notify |= audio_diag != app.audio_diag;
                         app.audio_diag = audio_diag;
