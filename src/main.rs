@@ -4128,7 +4128,8 @@ impl Render for NocturneApp {
         let win_height: f32 = window.viewport_size().height.into();
         // Dar pencerede ana sayfa ızgaraları 3 yerine 2 sütuna iner.
         let home_grid_columns = ui::home_grid_columns(win_width);
-        // Yalnızca sistem başlık çubuğu yoksa (ör. GNOME Wayland) `Some`.
+        // Başlık çubuğunu uygulama çiziyorsa (ör. GNOME Wayland) `Some`; düğmeler,
+        // sürükleme ve boyutlandırma şeritleri bu tek karara bağlıdır.
         #[cfg(target_os = "linux")]
         let client_tiling = window_chrome::client_tiling(window);
         #[cfg(target_os = "linux")]
