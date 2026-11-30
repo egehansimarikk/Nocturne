@@ -1585,6 +1585,18 @@ fn save_scrobble_queue_to_disk(queue: &VecDeque<PendingScrobbleItem>) {
     }
 }
 
+/// Projeyi destekleme sayfası (Kreosus).
+pub const SUPPORT_URL: &str = "https://kreosus.com/egehansimarikk";
+
+/// Adresi varsayılan tarayıcıda arka plan iş parçacığında açar; arayüzü bekletmez.
+pub fn open_url_in_background(url: &'static str) {
+    thread::spawn(move || {
+        if !open_url_in_default_browser(url) {
+            eprintln!("[Nocturne] Tarayıcı açılamadı: {url}");
+        }
+    });
+}
+
 fn open_url_in_default_browser(url: &str) -> bool {
     #[cfg(target_os = "windows")]
     {

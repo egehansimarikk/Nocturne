@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Sürüm Numarası (örn: 0.2.3)'
+        description: 'Sürüm Numarası (örn: 0.2.4)'
         required: true
-        default: '0.2.3'
+        default: '0.2.4'
 
 permissions:
   contents: read
@@ -227,10 +227,12 @@ jobs:
             ## Nocturne v${{ needs.validate.outputs.version }}
 
             ### 🇬🇧 English — What's New
-            - **Renamed Linux packages:** The `.deb` and `.rpm` packages are now called `nocturne-deezer`, so your package manager no longer confuses them with the unrelated `nocturne` package in Debian-based repositories. The app and the `nocturne` command keep their names.
-            - **Update checker:** On Linux, only `nocturne-deezer` packages and the `nocturne-linux-x86_64.tar.gz` archive are offered for download.
-            - **Upgrading from the `.deb` or `.rpm` of v0.2.2 or earlier:** Remove the old package once before installing: `sudo apt remove nocturne` or `sudo dnf remove nocturne`. Your settings and cache are kept.
-            - **Note:** The unrelated `nocturne` package also installs `/usr/bin/nocturne`, so it cannot be installed at the same time as `nocturne-deezer`.
+            - **Gapless playback and background pre-buffering (Linux):** The next track is prepared in the background shortly before the current one ends, then starts without added silence. Tracks are no longer cut off just before the end, and MP3 encoder padding is trimmed when the file describes it. If the next track isn't ready in time, for example on a slow connection, it loads the normal way with a short pause.
+            - **Audio output hot-plug recovery (Linux):** If an external DAC or USB headphones are disconnected, Nocturne moves to the system default output and keeps your position and play/pause state. When your selected device is reconnected, it switches back automatically; with PipeWire this can take several seconds and include a brief silence. Because playback continues, music may start playing through your speakers.
+            - **Two-tier cover-art cache (Windows and Linux):** A size-limited memory and disk cache (up to 64 MB of decoded images in memory and 200 MB on disk) shows recently viewed covers immediately, downloads each cover only once when several rows need it, and keeps cover-art RAM and GPU memory from growing without limit. Covers cached by earlier versions are downloaded again once.
+            - **Smart update downloads (Linux):** The in-app updater detects whether Nocturne was installed with `dpkg` (`.deb`), with `rpm` (`.rpm`), or neither (`.tar.gz`), and downloads the matching file. You still install it yourself.
+
+            > **Updating from v0.2.3:** The updater in v0.2.3 still offers the `.deb` on every Linux distribution. If you use the `.rpm` or `.tar.gz`, download that file from **Assets** this time.
 
             #### Installation (Windows)
             1. Download **`Nocturne-Setup-v${{ needs.validate.outputs.version }}-win64.exe`** from the **Assets** section below.
@@ -241,14 +243,18 @@ jobs:
             - **Debian / Ubuntu:** `sudo apt install ./nocturne-deezer_${{ needs.validate.outputs.version }}_amd64.deb`
             - **Fedora:** `sudo dnf install ./nocturne-deezer-${{ needs.validate.outputs.version }}-1.x86_64.rpm`
             - **Other distributions:** extract `nocturne-linux-x86_64.tar.gz` and run `./install.sh`. GTK 3, WebKitGTK 4.1 and the GStreamer plugins must already be installed.
+            - **Upgrading from the `.deb` or `.rpm` of v0.2.2 or earlier:** Remove the old package once before installing: `sudo apt remove nocturne` or `sudo dnf remove nocturne`. Your settings and cache are kept.
+            - **Note:** The unrelated `nocturne` package also installs `/usr/bin/nocturne`, so it cannot be installed at the same time as `nocturne-deezer`.
 
             ---
 
             ### 🇹🇷 Türkçe — Yenilikler
-            - **Linux paket adı değişti:** `.deb` ve `.rpm` paketlerinin adı artık `nocturne-deezer`; böylece paket yöneticiniz bunları Debian tabanlı depolardaki ilgisiz `nocturne` paketiyle karıştırmaz. Uygulamanın ve `nocturne` komutunun adı aynı kalır.
-            - **Güncelleme denetleyicisi:** Linux'ta indirme için yalnızca `nocturne-deezer` paketleri ve `nocturne-linux-x86_64.tar.gz` arşivi seçilir.
-            - **v0.2.2 veya daha eski `.deb` / `.rpm` paketinden geçiş:** Kurmadan önce eski paketi bir kez kaldırın: `sudo apt remove nocturne` veya `sudo dnf remove nocturne`. Ayarlarınız ve önbelleğiniz korunur.
-            - **Not:** İlgisiz `nocturne` paketi de `/usr/bin/nocturne` dosyasını kurduğu için `nocturne-deezer` ile aynı anda kurulu olamaz.
+            - **Kesintisiz çalma ve arka planda ön yükleme (Linux):** Sıradaki parça, çalan parça bitmeden kısa süre önce arka planda hazırlanır ve araya sessizlik eklenmeden başlar. Parçaların sonu artık erkenden kesilmez; MP3 kodlayıcı boşlukları da dosyada belirtilmişse kırpılır. Sıradaki parça zamanında hazır olmazsa (örneğin yavaş bağlantıda) kısa bir beklemeyle her zamanki gibi yüklenir.
+            - **Ses aygıtı tak-çıkar kurtarma (Linux):** Harici DAC veya USB kulaklık çıkarılırsa Nocturne sistemin varsayılan çıkışına geçer; parçadaki konumunuz ve oynat/duraklat durumunuz korunur. Seçtiğiniz aygıt yeniden takılınca otomatik olarak ona döner; PipeWire kullanılıyorsa bu birkaç saniye sürebilir ve kısa bir sessizlik olabilir. Çalma durmadığı için müzik hoparlörlerden devam edebilir.
+            - **İki katmanlı kapak görseli önbelleği (Windows ve Linux):** Boyutu sınırlı bellek ve disk önbelleği (bellekte en çok 64 MB çözülmüş görsel, diskte 200 MB), yakın zamanda görülen kapakları anında gösterir, aynı kapağı isteyen satırlar için tek indirme yapar ve kapak görsellerinin RAM ve GPU belleği kullanımının sınırsız büyümesini önler. Eski sürümlerin önbelleğe aldığı kapaklar bir kez yeniden indirilir.
+            - **Akıllı güncelleme indirme (Linux):** Uygulama içi güncelleyici, Nocturne'ün `dpkg` ile mi (`.deb`), `rpm` ile mi (`.rpm`) yoksa ikisi de olmadan mı (`.tar.gz`) kurulduğunu algılar ve uygun dosyayı indirir. Kurulumu yine siz yaparsınız.
+
+            > **v0.2.3'ten güncelleme:** v0.2.3'teki güncelleyici her Linux dağıtımında hâlâ `.deb` dosyasını önerir. `.rpm` veya `.tar.gz` kullanıyorsanız bu seferlik uygun dosyayı **Assets** bölümünden indirin.
 
             #### Kurulum (Windows)
             1. Aşağıdaki **Assets** bölümünden **`Nocturne-Setup-v${{ needs.validate.outputs.version }}-win64.exe`** kurulum dosyasını indirin.
@@ -259,6 +265,8 @@ jobs:
             - **Debian / Ubuntu:** `sudo apt install ./nocturne-deezer_${{ needs.validate.outputs.version }}_amd64.deb`
             - **Fedora:** `sudo dnf install ./nocturne-deezer-${{ needs.validate.outputs.version }}-1.x86_64.rpm`
             - **Diğer dağıtımlar:** `nocturne-linux-x86_64.tar.gz` arşivini açıp `./install.sh` çalıştırın. GTK 3, WebKitGTK 4.1 ve GStreamer eklentileri kurulu olmalıdır.
+            - **v0.2.2 veya daha eski `.deb` / `.rpm` paketinden geçiş:** Kurmadan önce eski paketi bir kez kaldırın: `sudo apt remove nocturne` veya `sudo dnf remove nocturne`. Ayarlarınız ve önbelleğiniz korunur.
+            - **Not:** İlgisiz `nocturne` paketi de `/usr/bin/nocturne` dosyasını kurduğu için `nocturne-deezer` ile aynı anda kurulu olamaz.
 
             ---
             ### Changelog / Değişiklik Geçmişi
