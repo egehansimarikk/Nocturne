@@ -23,6 +23,8 @@ impl AssetSource for NocturneAssets {
             path,
             [
                 "check.svg",
+                "copy.svg",
+                "square.svg",
                 "chevron-down.svg",
                 "chevron-left.svg",
                 "chevron-right.svg",
@@ -73,6 +75,8 @@ impl AssetSource for NocturneAssets {
             "icons/lucide/chevron-left.svg",
             "icons/lucide/chevron-right.svg",
             "icons/lucide/circle-user-round.svg",
+            "icons/lucide/copy.svg",
+            "icons/lucide/square.svg",
             "icons/lucide/discord.svg",
             "icons/lucide/disc-3.svg",
             "icons/lucide/download.svg",

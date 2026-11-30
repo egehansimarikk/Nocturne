@@ -7,6 +7,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "linux")]
+use crate::update_install::{self, AssetFormat, InstallError};
+
 // ============================================================================
 // GÜVENLİ ANAHTAR YÖNETİMİ (Compile-time Env -> Yerel Override -> Gömülü Fallback)
 // ============================================================================
@@ -1726,9 +1729,43 @@ pub enum UpdateCheckState {
     Checking,
     UpToDate,
     Available(ReleaseUpdateInfo),
-    Downloading { version: String, progress_pct: u8 },
-    Downloaded { version: String, file_path: PathBuf },
+    Downloading {
+        version: String,
+        progress_pct: u8,
+    },
+    Downloaded {
+        version: String,
+        file_path: PathBuf,
+    },
+    #[cfg(target_os = "linux")]
+    Installing {
+        version: String,
+    },
+    /// Kurulum bitti; `restart_path` yeni sürümün ikilisi.
+    #[cfg(target_os = "linux")]
+    Installed {
+        version: String,
+        restart_path: PathBuf,
+    },
+    #[cfg(target_os = "linux")]
+    InstallFailed {
+        version: String,
+        file_path: PathBuf,
+        error: InstallError,
+    },
     Error(String),
+}
+
+impl UpdateCheckState {
+    /// Yeni bir sürüm denetimi bu durumların üzerine yazmamalı.
+    fn is_busy(&self) -> bool {
+        match self {
+            Self::Checking | Self::Downloading { .. } => true,
+            #[cfg(target_os = "linux")]
+            Self::Installing { .. } | Self::Installed { .. } => true,
+            _ => false,
+        }
+    }
 }
 
 struct UpdateCheckerInner {
@@ -1739,6 +1776,10 @@ struct UpdateCheckerInner {
 pub struct UpdateChecker {
     inner: Arc<Mutex<UpdateCheckerInner>>,
     client: reqwest::blocking::Client,
+    /// Açılışta okunur: ikili güncellemeyle değiştirildikten sonra
+    /// `current_exe` aynı yolu " (deleted)" ekiyle döndürür.
+    #[cfg(target_os = "linux")]
+    current_exe: Option<PathBuf>,
 }
 
 impl Default for UpdateChecker {
@@ -1762,6 +1803,8 @@ impl UpdateChecker {
                 state: UpdateCheckState::Idle,
             })),
             client,
+            #[cfg(target_os = "linux")]
+            current_exe: std::env::current_exe().ok(),
         }
     }
 
@@ -1831,13 +1874,53 @@ impl UpdateChecker {
         }
     }
 
+    /// İndirilen dosyayı arka planda kurar; kurulum başlatıldıysa `true`.
+    /// `false`: bu dosya uygulama içinden kurulamaz.
+    #[cfg(target_os = "linux")]
+    pub fn install_update(&self) -> bool {
+        let (version, file_path) = {
+            let mut guard = self.inner.lock().unwrap();
+            let (version, file_path) = match &guard.state {
+                UpdateCheckState::Downloaded { version, file_path }
+                | UpdateCheckState::InstallFailed {
+                    version, file_path, ..
+                } if AssetFormat::from_path(file_path).is_some() => {
+                    (version.clone(), file_path.clone())
+                }
+                _ => return false,
+            };
+            guard.state = UpdateCheckState::Installing {
+                version: version.clone(),
+            };
+            (version, file_path)
+        };
+
+        let inner = self.inner.clone();
+        let current_exe = self.current_exe.clone();
+        thread::spawn(move || {
+            let result = match current_exe {
+                Some(exe) => update_install::install_asset(&file_path, &exe),
+                None => Err(InstallError::Failed("current_exe unavailable".to_string())),
+            };
+            inner.lock().unwrap().state = match result {
+                Ok(restart_path) => UpdateCheckState::Installed {
+                    version,
+                    restart_path,
+                },
+                Err(error) => UpdateCheckState::InstallFailed {
+                    version,
+                    file_path,
+                    error,
+                },
+            };
+        });
+        true
+    }
+
     pub fn check_in_background(&self, delay: Duration) {
         {
             let mut guard = self.inner.lock().unwrap();
-            if matches!(
-                guard.state,
-                UpdateCheckState::Checking | UpdateCheckState::Downloading { .. }
-            ) {
+            if guard.state.is_busy() {
                 return;
             }
             guard.state = UpdateCheckState::Checking;

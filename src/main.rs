@@ -17,6 +17,10 @@ mod linux_auth_window;
 mod mpris_linux;
 #[cfg(target_os = "linux")]
 mod output_recovery;
+#[cfg(target_os = "linux")]
+mod update_install;
+#[cfg(target_os = "linux")]
+mod window_chrome;
 
 mod cover_cache;
 mod i18n;
@@ -567,6 +571,9 @@ pub struct NocturneApp {
     config_save_deadline: Option<Instant>,
     lyrics_revision: u64,
     updater_state: UpdateCheckState,
+    /// İstemci taraflı başlık çubuğunda basılı fare pencere taşımaya hazır.
+    #[cfg(target_os = "linux")]
+    titlebar_drag_armed: bool,
     #[cfg(target_os = "linux")]
     audio_diag_revision: u64,
 }
@@ -1328,8 +1335,19 @@ impl NocturneApp {
                                 Instant::now(),
                             ));
                         }
+                        #[cfg(target_os = "linux")]
+                        if let UpdateCheckState::InstallFailed { error, .. } = &updater_state {
+                            app.action_notice =
+                                Some((app.install_error_message(error), Instant::now()));
+                        }
                         app.updater_state = updater_state;
                         should_notify = true;
+                        #[cfg(target_os = "linux")]
+                        if let UpdateCheckState::Installed { restart_path, .. } =
+                            &app.updater_state
+                        {
+                            app.restart_after_update(restart_path.clone(), cx);
+                        }
                     }
 
                     if app
@@ -1451,6 +1469,8 @@ impl NocturneApp {
             config_save_deadline: None,
             lyrics_revision: 0,
             updater_state,
+            #[cfg(target_os = "linux")]
+            titlebar_drag_armed: false,
             #[cfg(target_os = "linux")]
             audio_diag_revision: 0,
         }
@@ -1610,7 +1630,18 @@ impl NocturneApp {
     }
 
     fn persist_config(&self) {
-        let cfg = AppConfig {
+        let cfg = self.config_snapshot();
+        thread::spawn(move || cfg.save());
+    }
+
+    /// Süreç hemen kapanacağı için kaydı bekler; arka plan iş parçacığı yarıda kalır.
+    fn persist_before_exit(&mut self) {
+        self.discord_rpc.clear();
+        self.config_snapshot().save();
+    }
+
+    fn config_snapshot(&self) -> AppConfig {
+        AppConfig {
             volume: self.volume,
             exclusive_mode: self.share_mode == OutputShareMode::Exclusive,
             selected_device_id: self.selected_device_id.clone(),
@@ -1643,8 +1674,7 @@ impl NocturneApp {
                 .last_window_bounds
                 .map(|bounds| bounds.origin.y.as_f32()),
             window_maximized: self.last_window_maximized,
-        };
-        thread::spawn(move || cfg.save());
+        }
     }
 
     fn update_window_state(&mut self, window: &Window) {
@@ -3354,7 +3384,7 @@ impl NocturneApp {
         }))
     }
 
-    fn activate_update_action(&mut self) {
+    fn activate_update_action(&mut self, cx: &mut Context<Self>) {
         match self.updater.state() {
             UpdateCheckState::Available(_) => match self.updater.download_update() {
                 Ok(true) => {
@@ -3380,6 +3410,11 @@ impl NocturneApp {
                 }
             },
             UpdateCheckState::Downloaded { .. } => {
+                // Linux'ta desteklenen paketler uygulama içinden kurulur; diğerleri açılır.
+                #[cfg(target_os = "linux")]
+                if self.updater.install_update() {
+                    return;
+                }
                 if !self.updater.open_downloaded_file() {
                     self.action_notice = Some((
                         text(self.language, "İndirilen dosya açılamadı."),
@@ -3387,7 +3422,93 @@ impl NocturneApp {
                     ));
                 }
             }
-            _ => {}
+            #[cfg(target_os = "linux")]
+            UpdateCheckState::InstallFailed { .. } => {
+                self.updater.install_update();
+            }
+            // Otomatik yeniden başlatma başarısız olduysa düğme yeniden dener.
+            #[cfg(target_os = "linux")]
+            UpdateCheckState::Installed { restart_path, .. } => {
+                self.restart_after_update(restart_path, cx);
+            }
+            _ => {
+                let _ = cx;
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn restart_after_update(&mut self, restart_path: PathBuf, cx: &mut Context<Self>) {
+        self.persist_before_exit();
+        // GPUI eski süreç kapanınca verilen ikiliyi başlatır; iki örnek aynı anda
+        // MPRIS adını ve WebKit verisini kullanmaz. Başlatılamazsa uygulama açık kalır.
+        cx.set_restart_path(restart_path);
+        cx.restart();
+    }
+
+    /// Üst çubuk ve ayarlardaki güncelleme düğmesinin etiketi.
+    fn update_action_label(&self, state: &UpdateCheckState) -> Option<String> {
+        match state {
+            UpdateCheckState::Available(info) => Some(format!(
+                "v{} {}",
+                info.latest_version,
+                text(self.language, "İndir")
+            )),
+            UpdateCheckState::Downloading { progress_pct, .. } => Some(format!(
+                "{} %{progress_pct}",
+                text(self.language, "İndiriliyor...")
+            )),
+            #[cfg(target_os = "linux")]
+            UpdateCheckState::Downloaded { file_path, .. }
+                if update_install::AssetFormat::from_path(file_path).is_some() =>
+            {
+                Some(text(self.language, "Kur ve Yeniden Başlat"))
+            }
+            UpdateCheckState::Downloaded { .. } => Some(text(self.language, "Kur / Klasörde Aç")),
+            #[cfg(target_os = "linux")]
+            UpdateCheckState::Installing { .. } => Some(text(self.language, "Kuruluyor...")),
+            #[cfg(target_os = "linux")]
+            UpdateCheckState::Installed { .. } => Some(text(self.language, "Yeniden Başlat")),
+            #[cfg(target_os = "linux")]
+            UpdateCheckState::InstallFailed { .. } => {
+                Some(text(self.language, "Kurulumu Tekrar Dene"))
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn install_error_message(&self, error: &update_install::InstallError) -> String {
+        use update_install::InstallError;
+        let with_detail = |message: String, detail: &str| format!("{message} {detail}");
+        match error {
+            InstallError::Cancelled => text(
+                self.language,
+                "Kurulum iptal edildi: kimlik doğrulama penceresi kapatıldı.",
+            ),
+            InstallError::NotAuthorized(detail) => {
+                with_detail(text(self.language, "Kurulum için yetki alınamadı:"), detail)
+            }
+            InstallError::PkexecMissing => text(
+                self.language,
+                "pkexec bulunamadı; indirilen dosyayı elle kurun.",
+            ),
+            InstallError::ToolMissing(tool) => {
+                with_detail(text(self.language, "Gerekli araç bulunamadı:"), tool)
+            }
+            InstallError::UnsupportedAsset => {
+                text(self.language, "Bu dosya türü uygulama içinden kurulamıyor.")
+            }
+            InstallError::ManagedBinary(path) => with_detail(
+                text(
+                    self.language,
+                    "Bu kopya paket yöneticisine ait; arşivle güncellenmedi:",
+                ),
+                &path.display().to_string(),
+            ),
+            InstallError::Failed(detail) => {
+                with_detail(text(self.language, "Kurulum başarısız:"), detail)
+            }
         }
     }
 
@@ -3943,6 +4064,13 @@ impl NocturneApp {
     }
 }
 
+/// Üst çubuktaki etkileşimli grup; özel başlık çubuğunda sürükleme başlatmaz.
+fn titlebar_item<E: InteractiveElement>(element: E) -> E {
+    #[cfg(target_os = "linux")]
+    let element = window_chrome::swallow_titlebar_press(element);
+    element
+}
+
 impl Focusable for NocturneApp {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -4000,8 +4128,15 @@ impl Render for NocturneApp {
         let win_height: f32 = window.viewport_size().height.into();
         // Dar pencerede ana sayfa ızgaraları 3 yerine 2 sütuna iner.
         let home_grid_columns = ui::home_grid_columns(win_width);
+        // Yalnızca sistem başlık çubuğu yoksa (ör. GNOME Wayland) `Some`.
+        #[cfg(target_os = "linux")]
+        let client_tiling = window_chrome::client_tiling(window);
+        #[cfg(target_os = "linux")]
+        let window_controls_width = client_tiling.map_or(0.0, |_| window_chrome::CONTROLS_WIDTH);
+        #[cfg(not(target_os = "linux"))]
+        let window_controls_width = 0.0;
         // Dar pencerede üst çubuk düğmeleri yalnızca simgeye iner.
-        let compact_topbar = win_width < ui::TOPBAR_COMPACT_BELOW;
+        let compact_topbar = win_width - window_controls_width < ui::TOPBAR_COMPACT_BELOW;
         // Dar orta panelde "Karışık Çal" yalnızca simgeye iner.
         let compact_page_actions =
             ui::centre_content_width(win_width) < ui::PAGE_ACTIONS_COMPACT_BELOW;
@@ -4030,19 +4165,7 @@ impl Render for NocturneApp {
         let (_, _, scrollbar_max_offset, scrollbar_thumb_height, scrollbar_thumb_top) =
             self.track_list_scrollbar_metrics();
         let show_track_list_scrollbar = scrollbar_max_offset > 0.0 || self.tracks.len() > 10;
-        let update_action_label = match &self.updater_state {
-            UpdateCheckState::Available(info) => Some(format!(
-                "v{} {}",
-                info.latest_version,
-                text(self.language, "İndir")
-            )),
-            UpdateCheckState::Downloading { progress_pct, .. } => Some(format!(
-                "{} %{progress_pct}",
-                text(self.language, "İndiriliyor...")
-            )),
-            UpdateCheckState::Downloaded { .. } => Some(text(self.language, "Kur / Klasörde Aç")),
-            _ => None,
-        };
+        let update_action_label = self.update_action_label(&self.updater_state);
 
         div()
             .id("nocturne-root")
@@ -4113,8 +4236,9 @@ impl Render for NocturneApp {
             // 1. ÜST AUDIOPHILE DURUM, TEMA VE ARAMA BARI
             // 32 px kontroller; arama hapı dar pencerede sıkışmayı üstlenir,
             // panel düğmeleri dar pencerede yalnızca simgeye iner.
-            .child(
-                div()
+            .child({
+                let top_bar = div()
+                    .id("top-bar")
                     .h(px(ui::TOPBAR_H))
                     .px(px(16.0))
                     .flex_shrink_0()
@@ -4123,7 +4247,7 @@ impl Render for NocturneApp {
                     .justify_between()
                     .gap(px(12.0))
                     .child(
-                        div()
+                        titlebar_item(div())
                             .flex()
                             .flex_shrink_0()
                             .items_center()
@@ -4210,7 +4334,7 @@ impl Render for NocturneApp {
                             ),
                     )
                     .child(
-                        div()
+                        titlebar_item(div())
                             .id("search-box")
                             .flex_1()
                             // Dar pencerede üst çubuktaki sıkışmayı arama kutusu üstlenir.
@@ -4307,7 +4431,7 @@ impl Render for NocturneApp {
                             }),
                     )
                     .child(
-                        div()
+                        titlebar_item(div())
                             .flex()
                             .flex_shrink_0()
                             .items_center()
@@ -4324,7 +4448,7 @@ impl Render for NocturneApp {
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.search_focused = false;
-                                        this.activate_update_action();
+                                        this.activate_update_action(cx);
                                         cx.notify();
                                     })),
                                 )
@@ -4431,8 +4555,14 @@ impl Render for NocturneApp {
                                     cx.notify();
                                 })),
                             ),
-                    ),
-            )
+                    );
+                #[cfg(target_os = "linux")]
+                let top_bar = top_bar.when(client_tiling.is_some(), |bar| {
+                    window_chrome::titlebar_gestures(bar, cx)
+                        .child(window_chrome::window_controls(window, &pal))
+                });
+                top_bar
+            })
             // ARAMA GEÇMİŞİ HIZLI ERİŞİM
             .when(!self.search_history.is_empty(), |root| {
                 root.child(
@@ -6168,6 +6298,15 @@ impl Render for NocturneApp {
             .when(self.playlist_picker_track.is_some(), |root| {
                 root.child(self.render_playlist_picker(pal, cx))
             })
+            .map(|root| {
+                // Sistem çerçevesi yokken kenardan boyutlandırma da uygulamaya düşer.
+                #[cfg(target_os = "linux")]
+                let root = root.when_some(
+                    client_tiling.filter(|_| !window.is_fullscreen()),
+                    |root, tiling| root.children(window_chrome::resize_handles(tiling)),
+                );
+                root
+            })
             .when_some(self.action_notice.clone(), |root, (message, _)| {
                 root.child(
                     div()
@@ -6301,6 +6440,9 @@ fn main() {
                     #[cfg(target_os = "linux")]
                     crate::linux_icon::apply_window_icon(window);
                     cx.new(|cx| {
+                        // Süsleme modu birleştiriciden sonradan gelebilir.
+                        cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+                            .detach();
                         cx.observe_window_bounds(window, |app: &mut NocturneApp, window, _cx| {
                             app.update_window_state(window);
                         })
@@ -6314,10 +6456,7 @@ fn main() {
         let view_entity = window_handle.entity(cx).ok();
         cx.on_window_closed(move |cx: &mut App, _window_id| {
             if let Some(ref view) = view_entity {
-                let _ = view.update(cx, |app, _| {
-                    app.discord_rpc.clear();
-                    app.persist_config();
-                });
+                let _ = view.update(cx, |app, _| app.persist_before_exit());
             }
             if cx.windows().is_empty() {
                 cx.quit();
