@@ -2,7 +2,7 @@
 
 **Native, GPU-Accelerated Deezer Desktop Client for Windows & Linux, built with Rust & GPUI.**
 
-**Version `0.2.3`** • [Releases](https://github.com/egehansimarikk/nocturne/releases)
+**Version `0.2.4`** • [Releases](https://github.com/egehansimarikk/nocturne/releases)
 
 [🇬🇧 English](#-english) • [🇹🇷 Türkçe](#-türkçe)
 
@@ -14,10 +14,12 @@ Nocturne is a Deezer desktop client written from the ground up in Rust. It combi
 
 > **⚠️ Proprietary Source-Available Software:** This project is **NOT** open-source. You are permitted to clone and build the source code locally on your own personal computer for private, non-commercial use only. Redistribution of the source code or compiled binaries (executables, installers, packages or archives) is strictly prohibited. See [LICENSE.md](LICENSE.md) for full terms.
 
-### 🆕 What's New in v0.2.3
+### 🆕 What's New in v0.2.4
 
-* **Renamed Linux packages:** The `.deb` and `.rpm` packages are now called `nocturne-deezer`, so your package manager no longer confuses them with the unrelated `nocturne` package in Debian-based repositories. The app and the `nocturne` command keep their names.
-* **Update checker:** On Linux, only `nocturne-deezer` packages and the `nocturne-linux-x86_64.tar.gz` archive are offered for download.
+* **Gapless playback and background pre-buffering (Linux):** The next track is prepared in the background and starts without added silence. Tracks are no longer cut off just before the end, and MP3 encoder padding is trimmed when the file describes it. If the next track isn't ready in time, it loads the normal way.
+* **Audio output hot-plug recovery (Linux):** If an external DAC or USB headphones are disconnected, playback moves to the system default output, then returns to your selected device when it is reconnected. With PipeWire, switching back can take several seconds.
+* **Two-tier cover-art cache:** A size-limited memory and disk cache shows recently viewed covers immediately, avoids duplicate downloads and stops cover-art memory use from growing without limit.
+* **Smart update downloads (Linux):** The in-app updater downloads the `.deb`, `.rpm` or `.tar.gz` that matches your installation. The updater in v0.2.3 still offers the `.deb`, so `.rpm` and `.tar.gz` users should download this release manually.
 
 ### ✨ Key Features
 
@@ -54,7 +56,7 @@ Official builds are published only on [GitHub Releases](https://github.com/egeha
 
 #### Windows 10 / 11 (64-bit)
 
-1. Download **`Nocturne-Setup-v0.2.3-win64.exe`**.
+1. Download **`Nocturne-Setup-v0.2.4-win64.exe`**.
 2. Run the setup wizard to install or update Nocturne.
 
 The **Microsoft Edge WebView2 Runtime** is required (pre-installed on Windows 11).
@@ -70,13 +72,13 @@ For example, Ubuntu 24.04 meets this requirement; Ubuntu 22.04 and Debian 12 do 
 **Debian / Ubuntu (`.deb`)**
 
 ```bash
-sudo apt install ./nocturne-deezer_0.2.3_amd64.deb
+sudo apt install ./nocturne-deezer_0.2.4_amd64.deb
 ```
 
 **Fedora (`.rpm`)**
 
 ```bash
-sudo dnf install ./nocturne-deezer-0.2.3-1.x86_64.rpm
+sudo dnf install ./nocturne-deezer-0.2.4-1.x86_64.rpm
 ```
 
 **Other distributions (`.tar.gz`)**
@@ -144,6 +146,12 @@ The binary is created at `target/release/nocturne.exe` on Windows and `target/re
 | `+` / `-` | Volume up / down |
 | `Esc` | Close the active dialog or leave search |
 
+### ❤️ Support
+
+If you enjoy Nocturne, you can support its development on Kreosus:
+
+[![Support on Kreosus](https://img.shields.io/badge/Support%20on-Kreosus-ff424d?style=for-the-badge&logo=ko-fi&logoColor=white)](https://kreosus.com/egehansimarikk)
+
 ### 📜 License & Copyright
 
 **Copyright © 2026 Egehan Şımarık (`egehansimarikk`). All Rights Reserved.**
@@ -164,10 +172,12 @@ Nocturne, sıfırdan Rust ile yazılmış bir Deezer masaüstü istemcisidir. Ze
 
 > **⚠️ Özel Mülkiyet, Kaynağı Görülebilir Yazılım (Proprietary Source-Available):** Bu proje açık kaynak **DEĞİLDİR**. Kaynak kodu yalnızca kendi kişisel bilgisayarınızda, özel ve ticari olmayan kullanım amacıyla klonlayıp derleyebilirsiniz. Kaynak kodun veya derlenmiş dosyaların (çalıştırılabilir dosyalar, kurulum sihirbazları, paketler veya arşivler) yeniden dağıtılması kesinlikle yasaktır. Tüm koşullar için [LICENSE.md](LICENSE.md) dosyasına bakın.
 
-### 🆕 v0.2.3 Yenilikleri
+### 🆕 v0.2.4 Yenilikleri
 
-* **Linux paket adı değişti:** `.deb` ve `.rpm` paketlerinin adı artık `nocturne-deezer`; böylece paket yöneticiniz bunları Debian tabanlı depolardaki ilgisiz `nocturne` paketiyle karıştırmaz. Uygulamanın ve `nocturne` komutunun adı aynı kalır.
-* **Güncelleme denetleyicisi:** Linux'ta indirme için yalnızca `nocturne-deezer` paketleri ve `nocturne-linux-x86_64.tar.gz` arşivi seçilir.
+* **Kesintisiz çalma ve arka planda ön yükleme (Linux):** Sıradaki parça arka planda hazırlanır ve araya sessizlik eklenmeden başlar. Parçaların sonu artık erkenden kesilmez; MP3 kodlayıcı boşlukları dosyada belirtilmişse kırpılır. Sıradaki parça zamanında hazır olmazsa her zamanki gibi yüklenir.
+* **Ses aygıtı tak-çıkar kurtarma (Linux):** Harici DAC veya USB kulaklık çıkarılırsa çalma sistemin varsayılan çıkışına geçer; seçtiğiniz aygıt yeniden takılınca ona geri döner. PipeWire kullanılıyorsa geri dönüş birkaç saniye sürebilir.
+* **İki katmanlı kapak görseli önbelleği:** Boyutu sınırlı bellek ve disk önbelleği, yakın zamanda görülen kapakları anında gösterir, aynı kapağın tekrar tekrar indirilmesini önler ve kapak görsellerinin bellek kullanımının sınırsız büyümesini engeller.
+* **Akıllı güncelleme indirme (Linux):** Uygulama içi güncelleyici kurulumunuza uyan `.deb`, `.rpm` veya `.tar.gz` dosyasını indirir. v0.2.3'teki güncelleyici hâlâ `.deb` dosyasını önerdiği için `.rpm` ve `.tar.gz` kullanıcıları bu sürümü elle indirmelidir.
 
 ### ✨ Öne Çıkan Özellikler
 
@@ -204,7 +214,7 @@ Resmi derlemeler yalnızca [GitHub Releases](https://github.com/egehansimarikk/n
 
 #### Windows 10 / 11 (64-bit)
 
-1. **`Nocturne-Setup-v0.2.3-win64.exe`** dosyasını indirin.
+1. **`Nocturne-Setup-v0.2.4-win64.exe`** dosyasını indirin.
 2. Kurulum sihirbazını çalıştırarak Nocturne'ü kurun veya güncelleyin.
 
 **Microsoft Edge WebView2 Runtime** gereklidir (Windows 11'de ön yüklü gelir).
@@ -220,13 +230,13 @@ Resmi derlemeler yalnızca [GitHub Releases](https://github.com/egehansimarikk/n
 **Debian / Ubuntu (`.deb`)**
 
 ```bash
-sudo apt install ./nocturne-deezer_0.2.3_amd64.deb
+sudo apt install ./nocturne-deezer_0.2.4_amd64.deb
 ```
 
 **Fedora (`.rpm`)**
 
 ```bash
-sudo dnf install ./nocturne-deezer-0.2.3-1.x86_64.rpm
+sudo dnf install ./nocturne-deezer-0.2.4-1.x86_64.rpm
 ```
 
 **Diğer dağıtımlar (`.tar.gz`)**
@@ -293,6 +303,12 @@ Derlenen dosya Windows'ta `target/release/nocturne.exe`, Linux'ta `target/releas
 | `M` | Sesi kapat / aç |
 | `+` / `-` | Sesi artır / azalt |
 | `Esc` | Açık pencereyi kapat veya aramadan çık |
+
+### ❤️ Destek
+
+Nocturne'ü beğendiyseniz geliştirilmesine Kreosus üzerinden destek olabilirsiniz:
+
+[![Support on Kreosus](https://img.shields.io/badge/Support%20on-Kreosus-ff424d?style=for-the-badge&logo=ko-fi&logoColor=white)](https://kreosus.com/egehansimarikk)
 
 ### 📜 Lisans & Telif Hakkı
 

@@ -6,7 +6,9 @@ use crate::audio_engine::{
 };
 use crate::i18n::{LanguageSetting, text};
 use crate::icons::lucide_icon;
-use crate::integrations::{LastFmAuthStatus, UpdateCheckState};
+use crate::integrations::{
+    LastFmAuthStatus, SUPPORT_URL, UpdateCheckState, open_url_in_background,
+};
 use crate::spatial_audio::SpatialMode;
 use crate::theme::{ThemeId, ThemePalette};
 use crate::ui;
@@ -170,6 +172,7 @@ impl NocturneApp {
                             })
                             .when(self.settings_tab == SettingsTab::Connections, |body| {
                                 body.child(self.render_integrations_section(pal, cx))
+                                    .child(self.render_support_section(pal, cx))
                             }),
                     ),
             )
@@ -456,6 +459,64 @@ impl NocturneApp {
                         .child(text(self.language, lang.label()))
                 }),
             ))
+    }
+
+    /// Projeyi destekleme kartı: göze batmayan tek satır, tarayıcıda Kreosus açar.
+    fn render_support_section(
+        &mut self,
+        pal: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        ui::kit::card(ui::kit::Surface::Container, &pal)
+            .p(px(16.0))
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .child(ui::kit::icon_tile(
+                ui::kit::CONTROL_SM,
+                pal.primary_container,
+                "heart",
+                pal.on_primary_container,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal.text_primary))
+                            .child(text(self.language, "Nocturne'ü Destekle")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(pal.text_secondary))
+                            .child(text(
+                                self.language,
+                                "Nocturne'ü beğendiysen Kreosus üzerinden geliştirmeye destek olabilirsin.",
+                            )),
+                    ),
+            )
+            .child(
+                ui::kit::button(
+                    "support-kreosus-btn",
+                    ui::kit::ButtonVariant::Tonal,
+                    ui::kit::ControlSize::Small,
+                    Some("heart"),
+                    text(self.language, "Destek Ol"),
+                    &pal,
+                )
+                .flex_shrink_0()
+                .on_click(cx.listener(|_, _, _, cx| {
+                    open_url_in_background(SUPPORT_URL);
+                    cx.stop_propagation();
+                })),
+            )
     }
 
     fn render_integrations_section(
