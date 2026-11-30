@@ -1,6 +1,8 @@
-//! İstemci taraflı pencere süslemeleri (Linux). Sunucu taraflı süsleme sunmayan
-//! birleştiricilerde (GNOME Wayland) başlık çubuğunun işlevlerini üst çubuk
-//! üstlenir. Sistem başlık çubuğu varken (KDE Plasma, X11) hiçbiri eklenmez.
+//! İstemci taraflı pencere süslemeleri (Linux). Sistem başlık çubuğu olmayan
+//! ortamlarda (GNOME Wayland) başlık çubuğunun işlevlerini üst çubuk üstlenir.
+//! Hangi ortamda ekleneceğine [`should_use_client_chrome`] karar verir.
+
+use std::sync::OnceLock;
 
 use gpui::{
     Context, CursorStyle, Decorations, Div, InteractiveElement, MouseButton, MouseDownEvent,
@@ -19,12 +21,74 @@ pub const CONTROLS_WIDTH: f32 = 3.0 * BUTTON_SIZE + 2.0 * BUTTON_GAP + 12.0;
 const RESIZE_EDGE: f32 = 5.0;
 const RESIZE_CORNER: f32 = 10.0;
 
+/// Wayland'da sistem başlık çubuğu çizdiği bilinen masaüstleri. `PLASMA`, yalnız
+/// `DESKTOP_SESSION=plasma` tanımlı KDE oturumları içindir.
+const SSD_DESKTOPS: [&str; 8] = [
+    "KDE", "PLASMA", "HYPRLAND", "SWAY", "XFCE", "LXQT", "CINNAMON", "MATE",
+];
+
+/// Başlık çubuğunu uygulamanın çizip çizmeyeceği. GPUI `Server` bildirse de
+/// GNOME gibi sistem başlık çubuğu beklenmeyen ortamlarda `true` döner.
+/// `xdg_current_desktop`, [`desktop_names`] ile birleştirilmiş masaüstü adlarıdır.
+pub fn should_use_client_chrome(
+    decorations: Decorations,
+    xdg_current_desktop: Option<&str>,
+    wayland_display: Option<&str>,
+) -> bool {
+    if matches!(decorations, Decorations::Client { .. }) {
+        return true;
+    }
+    let desktop = xdg_current_desktop.unwrap_or_default().to_ascii_uppercase();
+    // KDE önce gelir: sistem başlık çubuğunun yanına ikinci düğme takımı eklenmez.
+    if desktop.contains("KDE") {
+        return false;
+    }
+    if desktop.contains("GNOME") {
+        return true;
+    }
+    wayland_display.is_some_and(|display| !display.is_empty())
+        && !SSD_DESKTOPS.iter().any(|name| desktop.contains(name))
+}
+
+/// `XDG_CURRENT_DESKTOP` ile `DESKTOP_SESSION` değerlerini birlikte sınanacak
+/// tek metne çevirir; biri eksik ya da genel bir ad olabilir.
+fn desktop_names(xdg_current_desktop: Option<&str>, desktop_session: Option<&str>) -> String {
+    [xdg_current_desktop, desktop_session]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// (masaüstü adları, `WAYLAND_DISPLAY`). Her karede okunmaması için saklanır.
+fn session_environment() -> &'static (String, Option<String>) {
+    static ENVIRONMENT: OnceLock<(String, Option<String>)> = OnceLock::new();
+    ENVIRONMENT.get_or_init(|| {
+        let var = |name: &str| std::env::var(name).ok();
+        (
+            desktop_names(
+                var("XDG_CURRENT_DESKTOP").as_deref(),
+                var("DESKTOP_SESSION").as_deref(),
+            ),
+            var("WAYLAND_DISPLAY"),
+        )
+    })
+}
+
 /// Süslemeleri uygulama çizmeliyse pencerenin kenara yaslanma durumu.
 pub fn client_tiling(window: &Window) -> Option<Tiling> {
-    match window.window_decorations() {
-        Decorations::Server => None,
-        Decorations::Client { tiling } => Some(tiling),
+    let decorations = window.window_decorations();
+    let (desktop, wayland_display) = session_environment();
+    if !should_use_client_chrome(decorations, Some(desktop), wayland_display.as_deref()) {
+        return None;
     }
+    Some(match decorations {
+        Decorations::Client { tiling } => tiling,
+        // Ortam kuralıyla açıldı: GPUI kenar bilgisi vermez. Ekranı kaplayan
+        // pencere kenarlarından boyutlandırılmamalı.
+        Decorations::Server if window.is_maximized() => Tiling::tiled(),
+        Decorations::Server => Tiling::default(),
+    })
 }
 
 /// Küçült, ekranı kapla / geri al ve kapat düğmeleri. Birleştiricinin
@@ -186,4 +250,81 @@ pub fn resize_handles(tiling: Tiling) -> Vec<Div> {
     .into_iter()
     .flatten()
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WAYLAND: Option<&str> = Some("wayland-0");
+
+    fn server(desktop: Option<&str>, wayland_display: Option<&str>) -> bool {
+        should_use_client_chrome(Decorations::Server, desktop, wayland_display)
+    }
+
+    #[test]
+    fn gnome_sessions_get_client_chrome_even_when_server_is_reported() {
+        for desktop in [
+            "GNOME",
+            "ubuntu:GNOME",
+            "pop:GNOME",
+            "GNOME-Classic:GNOME",
+            "gnome",
+        ] {
+            assert!(server(Some(desktop), WAYLAND), "{desktop}");
+        }
+        // GNOME kuralı Wayland değişkenine bağlı değildir.
+        assert!(server(Some("GNOME"), None));
+    }
+
+    #[test]
+    fn kde_keeps_its_native_titlebar() {
+        for desktop in ["KDE", "kde", "KDE:plasma", ":plasma"] {
+            assert!(!server(Some(desktop), WAYLAND), "{desktop}");
+            assert!(!server(Some(desktop), None), "{desktop}");
+        }
+    }
+
+    #[test]
+    fn explicit_client_decorations_always_get_client_chrome() {
+        let client = Decorations::Client {
+            tiling: Tiling::default(),
+        };
+        for desktop in [None, Some("GNOME"), Some("KDE"), Some("sway")] {
+            for wayland in [None, WAYLAND] {
+                assert!(
+                    should_use_client_chrome(client, desktop, wayland),
+                    "{desktop:?} {wayland:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_wayland_sessions_get_client_chrome() {
+        for desktop in [None, Some(""), Some("niri"), Some("river")] {
+            assert!(server(desktop, WAYLAND), "{desktop:?}");
+            // Wayland dışında GPUI'nin bildirdiğine güvenilir.
+            assert!(!server(desktop, None), "{desktop:?}");
+            assert!(!server(desktop, Some("")), "{desktop:?}");
+        }
+    }
+
+    #[test]
+    fn known_server_decorating_desktops_are_left_alone() {
+        for desktop in ["Hyprland", "sway", "XFCE", "LXQt", "X-Cinnamon", "MATE"] {
+            assert!(!server(Some(desktop), WAYLAND), "{desktop}");
+        }
+    }
+
+    #[test]
+    fn desktop_session_counts_alongside_xdg_current_desktop() {
+        let check = |xdg, session| server(Some(&desktop_names(xdg, session)), WAYLAND);
+        assert!(check(None, Some("gnome")));
+        assert!(check(Some("Unity"), Some("ubuntu-gnome")));
+        assert!(!check(None, Some("plasma")));
+        assert!(!check(Some("KDE"), Some("plasma")));
+        assert!(!check(None, Some("xfce")));
+        assert_eq!(desktop_names(None, None), "");
+    }
 }
