@@ -562,21 +562,15 @@ impl NocturneApp {
             | UpdateCheckState::Available(_)
             | UpdateCheckState::Downloading { .. } => pal.warning,
             UpdateCheckState::Downloaded { .. } => pal.success,
+            #[cfg(target_os = "linux")]
+            UpdateCheckState::Installing { .. } | UpdateCheckState::InstallFailed { .. } => {
+                pal.warning
+            }
+            #[cfg(target_os = "linux")]
+            UpdateCheckState::Installed { .. } => pal.success,
             UpdateCheckState::Idle | UpdateCheckState::Error(_) => pal.text_muted,
         };
-        let update_action_label = match &update_state {
-            UpdateCheckState::Available(info) => Some(format!(
-                "v{} {}",
-                info.latest_version,
-                text(self.language, "İndir")
-            )),
-            UpdateCheckState::Downloading { progress_pct, .. } => Some(format!(
-                "{} %{progress_pct}",
-                text(self.language, "İndiriliyor...")
-            )),
-            UpdateCheckState::Downloaded { .. } => Some(text(self.language, "Kur / Klasörde Aç")),
-            _ => None,
-        };
+        let update_action_label = self.update_action_label(&update_state);
 
         ui::kit::card(ui::kit::Surface::Container, &pal)
             .p(px(16.0))
@@ -880,6 +874,29 @@ impl NocturneApp {
                                                 file_path.display()
                                             )
                                         }
+                                        #[cfg(target_os = "linux")]
+                                        UpdateCheckState::Installing { version } => format!(
+                                            "{} (v{version})",
+                                            text(self.language, "Kuruluyor...")
+                                        ),
+                                        #[cfg(target_os = "linux")]
+                                        UpdateCheckState::Installed { version, .. } => format!(
+                                            "{} (v{version})",
+                                            text(
+                                                self.language,
+                                                "Güncelleme kuruldu; yeniden başlatın."
+                                            )
+                                        ),
+                                        #[cfg(target_os = "linux")]
+                                        UpdateCheckState::InstallFailed {
+                                            error,
+                                            file_path,
+                                            ..
+                                        } => format!(
+                                            "{}\n{}",
+                                            self.install_error_message(error),
+                                            file_path.display()
+                                        ),
                                         UpdateCheckState::Error(err) => {
                                             format!(
                                                 "{} {err}",
@@ -917,51 +934,7 @@ impl NocturneApp {
                                         .items_center()
                                         .gap(px(5.0))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            match this.updater.state() {
-                                                UpdateCheckState::Available(_) => {
-                                                    match this.updater.download_update() {
-                                                        Ok(true) => {
-                                                            this.action_notice = Some((
-                                                                text(
-                                                                    this.language,
-                                                                    "Güncelleme indirilmeye başladı.",
-                                                                ),
-                                                                std::time::Instant::now(),
-                                                            ));
-                                                        }
-                                                        Ok(false) => {
-                                                            this.action_notice = Some((
-                                                                text(
-                                                                    this.language,
-                                                                    "İndirme dosyası bulunamadı; sürüm sayfası açıldı.",
-                                                                ),
-                                                                std::time::Instant::now(),
-                                                            ));
-                                                        }
-                                                        Err(error) => {
-                                                            this.action_notice = Some((
-                                                                format!(
-                                                                    "{} {error}",
-                                                                    text(this.language, "Hata:")
-                                                                ),
-                                                                std::time::Instant::now(),
-                                                            ));
-                                                        }
-                                                    }
-                                                }
-                                                UpdateCheckState::Downloaded { .. } => {
-                                                    if !this.updater.open_downloaded_file() {
-                                                        this.action_notice = Some((
-                                                            text(
-                                                                this.language,
-                                                                "İndirilen dosya açılamadı.",
-                                                            ),
-                                                            std::time::Instant::now(),
-                                                        ));
-                                                    }
-                                                }
-                                                _ => {}
-                                            }
+                                            this.activate_update_action(cx);
                                             cx.notify();
                                         }))
                                         .when(
