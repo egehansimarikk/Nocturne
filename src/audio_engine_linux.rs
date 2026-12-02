@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::io::{Cursor, Read};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -10,8 +9,6 @@ use crate::output_recovery::{
     resolve_device,
 };
 use biquad::{Biquad, Coefficients, DirectForm1, Q_BUTTERWORTH_F32, ToHertz, Type};
-use blowfish::Blowfish;
-use cbc::cipher::{BlockDecryptMut, KeyIvInit};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, SampleRate, StreamConfig, SupportedStreamConfig};
 use serde::{Deserialize, Serialize};
@@ -26,9 +23,8 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
 use crate::output_format::OutputFormat;
+use crate::progressive_stream::{self, CancelFn};
 use crate::spatial_audio::{SpatialAudioController, SpatialDspEngine, SpatialMode};
-
-type BlowfishCbcDec = cbc::Decryptor<Blowfish>;
 
 const EQ_FREQS: [f32; 10] = [
     31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
@@ -2006,6 +2002,7 @@ fn spawn_decoder(handles: DecoderHandles, generation: u64, stream: StreamSource)
         url: stream_url,
         format_hint,
         used_fallback,
+        duration_sec,
         ..
     } = stream;
     let DecoderHandles {
@@ -2024,19 +2021,27 @@ fn spawn_decoder(handles: DecoderHandles, generation: u64, stream: StreamSource)
     thread::spawn(move || {
         // `Ok` = parça bitti ya da iptal edildi; `Err` = kullanıcıya bildirilecek hata.
         let run = move || -> Result<(), String> {
-            let cancelled = || {
-                stop_signal.load(Ordering::SeqCst)
-                    || ring.lock().map(|rb| !rb.owns(generation)).unwrap_or(true)
+            // Parça değişince ya da durdurulunca indirme ve çözme hemen bırakılır.
+            let cancelled: CancelFn = {
+                let stop_signal = Arc::clone(&stop_signal);
+                let ring = Arc::clone(&ring);
+                Arc::new(move || {
+                    stop_signal.load(Ordering::SeqCst)
+                        || ring.lock().map(|rb| !rb.owns(generation)).unwrap_or(true)
+                })
             };
-            let client = build_stream_client(CONNECT_TIMEOUT, STALL_TIMEOUT)?;
-            let Some(encrypted_bytes) = download_stream(&client, &stream_url, cancelled)? else {
+            // Akış indirilirken çözülür: ilk şeritler gelir gelmez Symphonia okumaya başlar.
+            let Some(reader) = progressive_stream::open(
+                progressive_stream::shared_client()?,
+                stream_url,
+                &derive_deezer_blowfish_key(stream_track_id),
+                duration_sec,
+                Arc::clone(&cancelled),
+            )?
+            else {
                 return Ok(());
             };
-
-            let blowfish_key = derive_deezer_blowfish_key(stream_track_id);
-            let decrypted = decrypt_deezer_stream(encrypted_bytes, &blowfish_key);
-            let cursor = Cursor::new(decrypted);
-            let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
+            let mss = MediaSourceStream::new(Box::new(reader), Default::default());
 
             let mut hint = Hint::new();
             let ext = if format_hint.to_ascii_uppercase().contains("FLAC") {
@@ -2100,12 +2105,9 @@ fn spawn_decoder(handles: DecoderHandles, generation: u64, stream: StreamSource)
                 .make(&track.codec_params, &DecoderOptions::default())
                 .map_err(|e| format!("Ses çözücü oluşturulamadı: {e}"))?;
 
-            match ring.lock() {
-                Ok(mut rb) if rb.track_generation == generation => {
-                    rb.finish_loading(&is_playing);
-                }
-                Ok(rb) if rb.is_staged(generation) => {}
-                _ => return Ok(()),
+            // Çalma, ilk yarım saniyelik ses tampona girince başlar (`release_preroll`).
+            if !ring.lock().is_ok_and(|rb| rb.owns(generation)) {
+                return Ok(());
             }
 
             let mut resampler = SincResampler::new(src_sr, initial_out_sr);
@@ -2185,6 +2187,7 @@ fn spawn_decoder(handles: DecoderHandles, generation: u64, stream: StreamSource)
 
                 let packet = match format.next_packet() {
                     Ok(p) => p,
+                    Err(_) if cancelled() => break,
                     Err(e) if !is_end_of_stream(&e) => {
                         return Err(format!("Ses akışı okunamadı: {e}"));
                     }
@@ -2207,6 +2210,7 @@ fn spawn_decoder(handles: DecoderHandles, generation: u64, stream: StreamSource)
                             break;
                         }
                         mark_decoding_finished(&ring, generation, &has_seek);
+                        release_preroll(&ring, generation, &is_playing);
                         at_eof = true;
                         continue;
                     }
@@ -2256,6 +2260,7 @@ fn spawn_decoder(handles: DecoderHandles, generation: u64, stream: StreamSource)
                 {
                     break;
                 }
+                release_preroll(&ring, generation, &is_playing);
             }
             Ok(())
         };
@@ -2318,66 +2323,9 @@ fn publish_source_badge(
 /// Hızlı denemeler tükendiğinde bir kez gösterilir (`i18n.rs` anahtarı).
 const NO_OUTPUT_MESSAGE: &str = "Ses çıkışı bulunamadı; yeniden denenmeye devam edilecek.";
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Yanıt başlıkları ya da sıradaki veri parçası için en uzun sessizlik süresi.
-const STALL_TIMEOUT: Duration = Duration::from_secs(20);
-const DOWNLOAD_CHUNK: usize = 64 * 1024;
 const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 32;
-
-/// reqwest 0.13'ün engelleyen istemcisinde `timeout`, başlık bekleme ve her `read`
-/// çağrısına ayrı ayrı uygulanır. Gövde parça parça okunduğu sürece bu bir toplam
-/// indirme sınırı değil, takılma sınırıdır (`bytes()` ise tüm gövdeyi tek sınıra bağlar).
-fn build_stream_client(
-    connect: Duration,
-    stall: Duration,
-) -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .connect_timeout(connect)
-        .timeout(stall)
-        .build()
-        .map_err(|e| format!("HTTP istemcisi başlatılamadı: {e}"))
-}
-
-/// Akışı belleğe indirir. İptal edilirse `Ok(None)`. Hata metinleri imzalı akış
-/// adresini içermez.
-fn download_stream(
-    client: &reqwest::blocking::Client,
-    url: &str,
-    cancelled: impl Fn() -> bool,
-) -> Result<Option<Vec<u8>>, String> {
-    let mut response = client
-        .get(url)
-        .send()
-        .map_err(|e| format!("Akış indirilemedi: {}", e.without_url()))?;
-    if !response.status().is_success() {
-        return Err(format!("Deezer CDN HTTP hatası: {}", response.status()));
-    }
-
-    let expected = response.content_length();
-    let mut data = Vec::with_capacity(expected.unwrap_or(0).min(256 * 1024 * 1024) as usize);
-    let mut chunk = vec![0u8; DOWNLOAD_CHUNK];
-    loop {
-        if cancelled() {
-            return Ok(None);
-        }
-        match response.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => data.extend_from_slice(&chunk[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(format!("Akış verisi okunamadı: {e}")),
-        }
-    }
-
-    if let Some(expected) = expected
-        && (data.len() as u64) < expected
-    {
-        return Err(format!(
-            "Akış eksik indirildi ({} / {expected} bayt)",
-            data.len()
-        ));
-    }
-    Ok(Some(data))
-}
+/// Çalmaya başlamadan önce tampona girmesi beklenen ses.
+const PREROLL_SECS: f64 = 0.5;
 
 /// Symphonia olağan dosya sonunu `UnexpectedEof` G/Ç hatasıyla bildirir.
 fn is_end_of_stream(err: &SymphoniaError) -> bool {
@@ -2489,21 +2437,6 @@ fn md5_digest(data: &[u8]) -> [u8; 16] {
     out[8..12].copy_from_slice(&c0.to_le_bytes());
     out[12..16].copy_from_slice(&d0.to_le_bytes());
     out
-}
-
-/// Deezer 2048-byte blok tabanlı Blowfish CBC çözümü (her 3. blok şifrelidir)
-fn decrypt_deezer_stream(mut data: Vec<u8>, key: &[u8; 16]) -> Vec<u8> {
-    const CHUNK_SIZE: usize = 2048;
-    const IV: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
-
-    for (chunk_idx, chunk) in data.chunks_mut(CHUNK_SIZE).enumerate() {
-        if chunk_idx % 3 == 0 && chunk.len() == CHUNK_SIZE {
-            if let Ok(cipher) = BlowfishCbcDec::new_from_slices(key, &IV) {
-                let _ = cipher.decrypt_padded_mut::<cbc::cipher::block_padding::NoPadding>(chunk);
-            }
-        }
-    }
-    data
 }
 
 /// Paketler arasında durum koruyan, Blackman pencereli sinc yeniden örnekleyici.
@@ -2725,6 +2658,22 @@ fn mark_decoding_finished(ring: &Mutex<RingBufferState>, generation: u64, has_se
     }
 }
 
+/// Çalan parçanın tamponunda [`PREROLL_SECS`] kadar ses birikince (ya da parça
+/// bundan kısaysa sonu çözülünce) yüklemeyi bitirir. Böylece çalma boş tamponla
+/// başlayıp ilk saniyede takılmaz; hazırlanan parçaya dokunmaz.
+fn release_preroll(ring: &Mutex<RingBufferState>, generation: u64, is_playing: &AtomicBool) {
+    let Ok(mut rb) = ring.lock() else {
+        return;
+    };
+    if rb.track_generation != generation || !rb.loading {
+        return;
+    }
+    let needed = (rb.buffer_sample_rate as f64 * PREROLL_SECS) as usize * 2;
+    if rb.samples.len() >= needed || rb.decoding_finished {
+        rb.finish_loading(is_playing);
+    }
+}
+
 fn rescale_frames(frames: u64, from_sr: u32, to_sr: u32) -> u64 {
     (frames as u128 * to_sr as u128 / from_sr.max(1) as u128) as u64
 }
@@ -2770,10 +2719,10 @@ mod tests {
         AudioDiagnostics, AudioEngine, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CodecParameters, DspState,
         LIMITER_THRESHOLD, MAX_CONSECUTIVE_DECODE_ERRORS, MAX_CONSECUTIVE_STREAM_ERRORS,
         PushOutcome, RingBufferState, SampleFormat, SincResampler, SourceInfo,
-        SpatialAudioController, SpatialMode, SymphoniaError, build_stream_client,
-        decode_error_is_fatal, download_stream, format_score, is_end_of_stream, is_truncated,
-        mark_decoding_finished, push_frames, retarget_ring, sample_format_bits,
-        sample_format_label, soft_limit, source_diagnostic_line, stream_error_is_fatal,
+        SpatialAudioController, SpatialMode, SymphoniaError, decode_error_is_fatal, format_score,
+        is_end_of_stream, is_truncated, mark_decoding_finished, push_frames, retarget_ring,
+        sample_format_bits, sample_format_label, soft_limit, source_diagnostic_line,
+        stream_error_is_fatal,
     };
     use super::{
         ConfigRange, LinuxBitDepth, LinuxSampleRate, OutputRequestStatus, output_request_status,
@@ -2781,6 +2730,7 @@ mod tests {
     };
     use super::{DecoderHandles, ErrorReporter, StreamSource, TrackTransition, spawn_decoder};
     use super::{curate_output_devices, parse_asound_cards};
+    use crate::progressive_stream::test_server::{ServerOptions, serve};
     use std::io::{Cursor, Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -3025,6 +2975,132 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// Uzun bir FLAC'ı şifreleyip yerel sunucudan sunar.
+    fn streamed_flac(
+        track_id: u64,
+        blocks: u8,
+        options: ServerOptions,
+    ) -> (
+        StreamSource,
+        crate::progressive_stream::test_server::TestServer,
+    ) {
+        let server = serve(
+            encrypt_like_deezer(flac_with(blocks, blocks, first_sample), track_id),
+            options,
+        );
+        let stream = StreamSource {
+            track_id,
+            stream_track_id: track_id,
+            url: server.url.clone(),
+            format_hint: "FLAC".to_string(),
+            used_fallback: None,
+            duration_sec: blocks as f64 * FLAC_BLOCK as f64 / 44_100.0,
+        };
+        (stream, server)
+    }
+
+    /// Yüklenmekte olan bir parça için halka ve çözücü tutamakları.
+    fn loading_track(output_rate: u32) -> (Arc<Mutex<RingBufferState>>, DecoderHandles, u64) {
+        let ring = Arc::new(Mutex::new(RingBufferState::new(output_rate)));
+        let generation = {
+            let mut rb = ring.lock().unwrap();
+            rb.active_track_id = 1;
+            rb.loading = true;
+            rb.decoding_finished = false;
+            rb.track_generation = rb.new_generation();
+            rb.track_generation
+        };
+        let handles = handles(&ring);
+        (ring, handles, generation)
+    }
+
+    #[test]
+    fn playback_starts_before_the_download_finishes() {
+        // 40 blok ≈ 3,7 s, ≈ 655 KB; sunucu ilk 200 KB'tan (≈ 1,1 s) sonra bekler.
+        const HELD: usize = 200 * 1024;
+        let (stream, server) = streamed_flac(
+            1,
+            40,
+            ServerOptions {
+                hold_after: Some(HELD),
+                ..ServerOptions::default()
+            },
+        );
+        let (ring, handles, generation) = loading_track(44_100);
+        let is_playing = Arc::clone(&handles.is_playing);
+        spawn_decoder(handles, generation, stream);
+
+        // Ön tampon dolunca çalma başlar; dosyanın çoğu henüz gönderilmedi.
+        wait_for(&ring, "ilk PCM kareleri", |rb| !rb.loading);
+        {
+            let rb = ring.lock().unwrap();
+            assert!(rb.samples.len() >= 44_100, "en az 0,5 s ses beklenir");
+            assert!(!rb.decoding_finished);
+        }
+        assert!(is_playing.load(Ordering::SeqCst));
+        assert!(*server.sent.lock().unwrap() <= HELD as u64);
+
+        server.gate.store(true, Ordering::SeqCst);
+        wait_for(&ring, "parça sonu", |rb| rb.decoding_finished);
+        let mut rb = ring.lock().unwrap();
+        let frames: Vec<_> = std::iter::from_fn(|| rb.next_frame(false)).collect();
+        let expected: Vec<_> = (0..40 * FLAC_BLOCK)
+            .map(|i| {
+                let value = first_sample(i) as f32 / 32_768.0;
+                (value, value)
+            })
+            .collect();
+        assert!(frames == expected, "akıştan çözülen kareler birebir olmalı");
+        rb.discard_track(&AtomicBool::new(false));
+    }
+
+    #[test]
+    fn seek_beyond_the_downloaded_range_lands_on_the_exact_frame() {
+        // ≈ 130 KB/s: sıralı indirme 3 saniyeye ancak ~4 s'de ulaşırdı.
+        let (stream, server) = streamed_flac(
+            1,
+            40,
+            ServerOptions {
+                chunk: 4096,
+                gap: Duration::from_millis(30),
+                ..ServerOptions::default()
+            },
+        );
+        let (ring, handles, generation) = loading_track(44_100);
+        let has_seek = Arc::clone(&handles.has_seek);
+        let seek_target_ms = Arc::clone(&handles.seek_target_ms);
+        spawn_decoder(handles, generation, stream);
+        wait_for(&ring, "çalma başladı", |rb| !rb.loading);
+
+        let started = Instant::now();
+        {
+            // `AudioEngine::seek_to` ile aynı sıra: hedef, bayrak, halka kilidi altında.
+            let mut rb = ring.lock().unwrap();
+            seek_target_ms.store(3_000, Ordering::SeqCst);
+            has_seek.store(true, Ordering::SeqCst);
+            rb.decoding_finished = false;
+        }
+        wait_for(&ring, "seek sonrası ses", |rb| {
+            !has_seek.load(Ordering::SeqCst) && rb.played_frames == 132_300 && rb.samples.len() >= 8
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "seek aralık isteğiyle yapılmalı: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            server.requests.lock().unwrap().len() > 1,
+            "aralık isteği yok"
+        );
+
+        let mut rb = ring.lock().unwrap();
+        for i in 132_300..132_304 {
+            let value = first_sample(i) as f32 / 32_768.0;
+            assert_eq!(rb.next_frame(false), Some((value, value)), "kare {i}");
+        }
+        rb.discard_track(&AtomicBool::new(false));
     }
 
     #[test]
@@ -3511,84 +3587,6 @@ mod tests {
             output_request_status(Rate::Hz192000, Bits::Bit24, &AudioDiagnostics::default()),
             AsRequested
         );
-    }
-
-    /// Tek isteğe yanıt veren yerel sunucu. Parçalar arasında `gap` kadar bekler.
-    fn serve_once(
-        status: &'static str,
-        declared_len: usize,
-        chunks: usize,
-        gap: Duration,
-        hold_open: Duration,
-    ) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!(
-            "http://{}/track?token=gizli",
-            listener.local_addr().unwrap()
-        );
-        thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let _ = socket.read(&mut [0u8; 4096]);
-            let _ = write!(
-                socket,
-                "HTTP/1.1 {status}\r\nContent-Length: {declared_len}\r\nConnection: close\r\n\r\n"
-            );
-            for _ in 0..chunks {
-                thread::sleep(gap);
-                if socket.write_all(&[7u8; 100]).is_err() {
-                    return;
-                }
-                let _ = socket.flush();
-            }
-            thread::sleep(hold_open);
-        });
-        url
-    }
-
-    const STALL: Duration = Duration::from_millis(600);
-
-    #[test]
-    fn slow_but_steady_download_outlives_the_stall_timeout() {
-        let url = serve_once(
-            "200 OK",
-            1_000,
-            10,
-            Duration::from_millis(150),
-            Duration::ZERO,
-        );
-        let client = build_stream_client(STALL, STALL).unwrap();
-        let started = Instant::now();
-        let data = download_stream(&client, &url, || false).unwrap().unwrap();
-        assert_eq!(data.len(), 1_000);
-        assert!(started.elapsed() > STALL, "toplam süre sınırı olmamalı");
-    }
-
-    #[test]
-    fn stalled_truncated_and_rejected_downloads_fail_without_leaking_the_url() {
-        let client = build_stream_client(STALL, STALL).unwrap();
-        let stalled = serve_once("200 OK", 1_000, 2, Duration::ZERO, Duration::from_secs(3));
-        let truncated = serve_once("200 OK", 1_000, 3, Duration::ZERO, Duration::ZERO);
-        let rejected = serve_once("403 Forbidden", 0, 0, Duration::ZERO, Duration::ZERO);
-
-        let started = Instant::now();
-        for url in [stalled, truncated, rejected] {
-            let err = download_stream(&client, &url, || false).unwrap_err();
-            assert!(!err.contains("gizli"), "{err}");
-        }
-        assert!(started.elapsed() < Duration::from_secs(3));
-    }
-
-    #[test]
-    fn cancelled_download_is_not_reported_as_an_error() {
-        let url = serve_once(
-            "200 OK",
-            1_000,
-            10,
-            Duration::from_millis(10),
-            Duration::ZERO,
-        );
-        let client = build_stream_client(STALL, STALL).unwrap();
-        assert_eq!(download_stream(&client, &url, || true), Ok(None));
     }
 
     fn ring_mid_track(sr: u32, played_secs: u64, buffered_secs: u64) -> RingBufferState {

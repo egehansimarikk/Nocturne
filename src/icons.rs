@@ -66,6 +66,8 @@ impl AssetSource for NocturneAssets {
                 "x.svg",
                 "orbit.svg",
                 "languages.svg",
+                "triangle-alert.svg",
+                "loader-circle.svg",
             ]
         ))
     }
@@ -114,6 +116,8 @@ impl AssetSource for NocturneAssets {
             "icons/lucide/x.svg",
             "icons/lucide/orbit.svg",
             "icons/lucide/languages.svg",
+            "icons/lucide/triangle-alert.svg",
+            "icons/lucide/loader-circle.svg",
         ];
 
         Ok(all
@@ -165,6 +169,8 @@ pub fn lucide_icon(name: &'static str, size_px: f32, color: Rgba) -> Svg {
         "volume-x" => SharedString::new_static("icons/lucide/volume-x.svg"),
         "orbit" => SharedString::new_static("icons/lucide/orbit.svg"),
         "languages" => SharedString::new_static("icons/lucide/languages.svg"),
+        "triangle-alert" => SharedString::new_static("icons/lucide/triangle-alert.svg"),
+        "loader-circle" => SharedString::new_static("icons/lucide/loader-circle.svg"),
         "x" => SharedString::new_static("icons/lucide/x.svg"),
         _ => SharedString::new(format!("icons/lucide/{name}.svg")),
     };
