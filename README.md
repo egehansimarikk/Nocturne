@@ -2,7 +2,7 @@
 
 **Native, GPU-Accelerated Deezer Desktop Client for Windows & Linux, built with Rust & GPUI.**
 
-**Version `0.2.4`** • [Releases](https://github.com/egehansimarikk/nocturne/releases)
+**Version `0.2.5`** • [Releases](https://github.com/egehansimarikk/nocturne/releases)
 
 [🇬🇧 English](#-english) • [🇹🇷 Türkçe](#-türkçe)
 
@@ -14,12 +14,12 @@ Nocturne is a Deezer desktop client written from the ground up in Rust. It combi
 
 > **⚠️ Proprietary Source-Available Software:** This project is **NOT** open-source. You are permitted to clone and build the source code locally on your own personal computer for private, non-commercial use only. Redistribution of the source code or compiled binaries (executables, installers, packages or archives) is strictly prohibited. See [LICENSE.md](LICENSE.md) for full terms.
 
-### 🆕 What's New in v0.2.4
+### 🆕 What's New in v0.2.5
 
-* **Gapless playback and background pre-buffering (Linux):** The next track is prepared in the background and starts without added silence. Tracks are no longer cut off just before the end, and MP3 encoder padding is trimmed when the file describes it. If the next track isn't ready in time, it loads the normal way.
-* **Audio output hot-plug recovery (Linux):** If an external DAC or USB headphones are disconnected, playback moves to the system default output, then returns to your selected device when it is reconnected. With PipeWire, switching back can take several seconds.
-* **Two-tier cover-art cache:** A size-limited memory and disk cache shows recently viewed covers immediately, avoids duplicate downloads and stops cover-art memory use from growing without limit.
-* **Smart update downloads (Linux):** The in-app updater downloads the `.deb`, `.rpm` or `.tar.gz` that matches your installation. The updater in v0.2.3 still offers the `.deb`, so `.rpm` and `.tar.gz` users should download this release manually.
+* **Progressive streaming and instant track start (Linux):** Playback begins once about 0.5 seconds of audio is decoded. The rest of the track is downloaded, decrypted and decoded in the background while it plays, staying about 20 seconds ahead. Tracks reuse kept-alive HTTP connections, and seeking past the downloaded part uses an HTTP `Range` request aligned to Deezer's 2048-byte encryption blocks.
+* **In-app update installation (Linux):** Downloaded `.deb` (`apt-get`), `.rpm` (`dnf` or `rpm`) and `.tar.gz` updates are installed from within the app, using `pkexec` when administrator rights are needed, and Nocturne restarts. The updater in v0.2.4 only downloads, so install v0.2.5 yourself this once.
+* **Window controls on GNOME Wayland (Linux):** On desktops that don't draw a title bar, Nocturne shows its own minimize, maximize/restore and close buttons, and the window can be moved from the top bar and resized from its edges. KDE Plasma keeps its own title bar without duplicate buttons.
+* **GStreamer plugin check (Linux):** At startup, Nocturne checks for the GStreamer plugins it needs and, if any are missing, offers a one-click install for your distribution through `pkexec` (`apt-get`, `dnf`, `pacman` or `zypper`).
 
 ### ✨ Key Features
 
@@ -38,7 +38,7 @@ Nocturne is a Deezer desktop client written from the ground up in Rust. It combi
   * **Discord Rich Presence:** Track, artist, artwork and playback time.
   * **Last.fm:** *Now Playing* updates and scrobbling at 50% or 4 minutes, with an offline queue.
   * **System media controls:** Windows media transport controls and Linux MPRIS.
-* **Update Checker:** Checks GitHub Releases for new versions and downloads them from within the app.
+* **Update Checker:** Checks GitHub Releases for new versions and downloads them from within the app. On Linux, downloaded `.deb`, `.rpm` and `.tar.gz` updates are also installed in-app, after which Nocturne restarts.
 * **10 Interface Languages:** Türkçe, English, Deutsch, Français, Español, Русский, Azərbaycanca, العربية, 日本語 and 简体中文. Follows your system language by default (falls back to English).
 
 ### 🖥️ Platform Differences
@@ -56,7 +56,7 @@ Official builds are published only on [GitHub Releases](https://github.com/egeha
 
 #### Windows 10 / 11 (64-bit)
 
-1. Download **`Nocturne-Setup-v0.2.4-win64.exe`**.
+1. Download **`Nocturne-Setup-v0.2.5-win64.exe`**.
 2. Run the setup wizard to install or update Nocturne.
 
 The **Microsoft Edge WebView2 Runtime** is required (pre-installed on Windows 11).
@@ -72,13 +72,13 @@ For example, Ubuntu 24.04 meets this requirement; Ubuntu 22.04 and Debian 12 do 
 **Debian / Ubuntu (`.deb`)**
 
 ```bash
-sudo apt install ./nocturne-deezer_0.2.4_amd64.deb
+sudo apt install ./nocturne-deezer_0.2.5_amd64.deb
 ```
 
 **Fedora (`.rpm`)**
 
 ```bash
-sudo dnf install ./nocturne-deezer-0.2.4-1.x86_64.rpm
+sudo dnf install ./nocturne-deezer-0.2.5-1.x86_64.rpm
 ```
 
 **Other distributions (`.tar.gz`)**
@@ -96,7 +96,7 @@ A per-user install places the binary in `~/.local/bin`; make sure that directory
 
 > **GStreamer:** For WebKitGTK media support, install the `base`, `good`, `bad`, `ugly` and `libav` plugin sets. The `.deb` and `.rpm` packages only *recommend* plugins (the `.rpm` lists just `base`, `good` and `bad-free`), so check that they are installed.
 
-> **Updating on Linux:** The in-app updater downloads the file that matches your installation: `.deb` if Nocturne is registered with `dpkg`, `.rpm` if it is registered with `rpm`, and `nocturne-linux-x86_64.tar.gz` otherwise (an AppImage looks for an `.AppImage` first). It only downloads the file; you still install it yourself. If you keep a `.tar.gz` copy next to an installed package, the updater offers the package.
+> **Updating on Linux:** The in-app updater downloads the file that matches your installation: `.deb` if Nocturne is registered with `dpkg`, `.rpm` if it is registered with `rpm`, and `nocturne-linux-x86_64.tar.gz` otherwise (an AppImage looks for an `.AppImage` first). When you click **Install & Restart**, Nocturne installs the file and restarts: a `.deb` with `apt-get` and an `.rpm` with `dnf` (or `rpm`), both through `pkexec`, which asks for your password. A `.tar.gz` update replaces the program file in place and uses `pkexec` only if its folder isn't writable; a copy installed by your package manager is never overwritten from an archive. Other files, such as an AppImage, are opened for you to install yourself. If you keep a `.tar.gz` copy next to an installed package, the updater offers the package.
 
 **Uninstall:** `sudo apt remove nocturne-deezer`, `sudo dnf remove nocturne-deezer`, or `./uninstall.sh` from the extracted archive. Your settings and cache in `~/.local/share/Nocturne` are not removed.
 
@@ -172,12 +172,12 @@ Nocturne, sıfırdan Rust ile yazılmış bir Deezer masaüstü istemcisidir. Ze
 
 > **⚠️ Özel Mülkiyet, Kaynağı Görülebilir Yazılım (Proprietary Source-Available):** Bu proje açık kaynak **DEĞİLDİR**. Kaynak kodu yalnızca kendi kişisel bilgisayarınızda, özel ve ticari olmayan kullanım amacıyla klonlayıp derleyebilirsiniz. Kaynak kodun veya derlenmiş dosyaların (çalıştırılabilir dosyalar, kurulum sihirbazları, paketler veya arşivler) yeniden dağıtılması kesinlikle yasaktır. Tüm koşullar için [LICENSE.md](LICENSE.md) dosyasına bakın.
 
-### 🆕 v0.2.4 Yenilikleri
+### 🆕 v0.2.5 Yenilikleri
 
-* **Kesintisiz çalma ve arka planda ön yükleme (Linux):** Sıradaki parça arka planda hazırlanır ve araya sessizlik eklenmeden başlar. Parçaların sonu artık erkenden kesilmez; MP3 kodlayıcı boşlukları dosyada belirtilmişse kırpılır. Sıradaki parça zamanında hazır olmazsa her zamanki gibi yüklenir.
-* **Ses aygıtı tak-çıkar kurtarma (Linux):** Harici DAC veya USB kulaklık çıkarılırsa çalma sistemin varsayılan çıkışına geçer; seçtiğiniz aygıt yeniden takılınca ona geri döner. PipeWire kullanılıyorsa geri dönüş birkaç saniye sürebilir.
-* **İki katmanlı kapak görseli önbelleği:** Boyutu sınırlı bellek ve disk önbelleği, yakın zamanda görülen kapakları anında gösterir, aynı kapağın tekrar tekrar indirilmesini önler ve kapak görsellerinin bellek kullanımının sınırsız büyümesini engeller.
-* **Akıllı güncelleme indirme (Linux):** Uygulama içi güncelleyici kurulumunuza uyan `.deb`, `.rpm` veya `.tar.gz` dosyasını indirir. v0.2.3'teki güncelleyici hâlâ `.deb` dosyasını önerdiği için `.rpm` ve `.tar.gz` kullanıcıları bu sürümü elle indirmelidir.
+* **Kademeli akış ve anında başlayan parçalar (Linux):** Çalma, yaklaşık 0,5 saniyelik ses çözülür çözülmez başlar. Parçanın geri kalanı çalarken arka planda indirilir, şifresi çözülür ve çözümlenir; indirme yaklaşık 20 saniye önde kalır. Parçalar açık tutulan HTTP bağlantılarını yeniden kullanır; henüz inmemiş bir konuma atlamak, Deezer'ın 2048 baytlık şifreleme bloklarına hizalı bir HTTP `Range` isteği kullanır.
+* **Uygulama içinden güncelleme kurulumu (Linux):** İndirilen `.deb` (`apt-get`), `.rpm` (`dnf` veya `rpm`) ve `.tar.gz` güncellemeleri uygulama içinden, yönetici yetkisi gerekiyorsa `pkexec` ile kurulur ve Nocturne yeniden başlar. v0.2.4'teki güncelleyici yalnızca indirdiği için v0.2.5'i bu seferlik kendiniz kurun.
+* **GNOME Wayland'da pencere düğmeleri (Linux):** Başlık çubuğu çizmeyen masaüstlerinde Nocturne kendi küçült, ekranı kapla / geri al ve kapat düğmelerini gösterir; pencere üst çubuktan taşınabilir ve kenarlarından boyutlandırılabilir. KDE Plasma kendi başlık çubuğunu ikinci bir düğme takımı olmadan korur.
+* **GStreamer eklenti denetimi (Linux):** Nocturne açılışta gereken GStreamer eklentilerini denetler; eksik varsa dağıtımınıza uygun paketleri `pkexec` üzerinden tek tıkla kurmayı önerir (`apt-get`, `dnf`, `pacman` veya `zypper`).
 
 ### ✨ Öne Çıkan Özellikler
 
@@ -196,7 +196,7 @@ Nocturne, sıfırdan Rust ile yazılmış bir Deezer masaüstü istemcisidir. Ze
   * **Discord Rich Presence:** Şarkı, sanatçı, kapak görseli ve çalma süresi.
   * **Last.fm:** *Şu An Çalıyor* güncellemeleri ve %50 veya 4 dakika eşiğinde, çevrimdışı kuyruk destekli scrobble.
   * **Sistem medya kontrolleri:** Windows medya aktarım denetimleri ve Linux MPRIS.
-* **Güncelleme Denetleyicisi:** GitHub Releases üzerinden yeni sürümleri denetler ve uygulama içinden indirir.
+* **Güncelleme Denetleyicisi:** GitHub Releases üzerinden yeni sürümleri denetler ve uygulama içinden indirir. Linux'ta indirilen `.deb`, `.rpm` ve `.tar.gz` güncellemeleri uygulama içinden kurulur ve Nocturne ardından yeniden başlar.
 * **10 Arayüz Dili:** Türkçe, English, Deutsch, Français, Español, Русский, Azərbaycanca, العربية, 日本語 ve 简体中文. Varsayılan olarak sistem dilini izler (desteklenmeyen dillerde İngilizce kullanılır).
 
 ### 🖥️ Platform Farkları
@@ -214,7 +214,7 @@ Resmi derlemeler yalnızca [GitHub Releases](https://github.com/egehansimarikk/n
 
 #### Windows 10 / 11 (64-bit)
 
-1. **`Nocturne-Setup-v0.2.4-win64.exe`** dosyasını indirin.
+1. **`Nocturne-Setup-v0.2.5-win64.exe`** dosyasını indirin.
 2. Kurulum sihirbazını çalıştırarak Nocturne'ü kurun veya güncelleyin.
 
 **Microsoft Edge WebView2 Runtime** gereklidir (Windows 11'de ön yüklü gelir).
@@ -230,13 +230,13 @@ Resmi derlemeler yalnızca [GitHub Releases](https://github.com/egehansimarikk/n
 **Debian / Ubuntu (`.deb`)**
 
 ```bash
-sudo apt install ./nocturne-deezer_0.2.4_amd64.deb
+sudo apt install ./nocturne-deezer_0.2.5_amd64.deb
 ```
 
 **Fedora (`.rpm`)**
 
 ```bash
-sudo dnf install ./nocturne-deezer-0.2.4-1.x86_64.rpm
+sudo dnf install ./nocturne-deezer-0.2.5-1.x86_64.rpm
 ```
 
 **Diğer dağıtımlar (`.tar.gz`)**
@@ -254,7 +254,7 @@ Kullanıcıya özel kurulum, programı `~/.local/bin` dizinine koyar; bu dizinin
 
 > **GStreamer:** WebKitGTK medya desteği için `base`, `good`, `bad`, `ugly` ve `libav` eklenti setlerini kurun. `.deb` ve `.rpm` paketleri eklentileri yalnızca *önerir* (`.rpm` sadece `base`, `good` ve `bad-free` setlerini listeler); kurulu olduklarını kontrol edin.
 
-> **Linux'ta güncelleme:** Uygulama içi güncelleyici kurulumunuza uyan dosyayı indirir: Nocturne `dpkg`'de kayıtlıysa `.deb`, `rpm`'de kayıtlıysa `.rpm`, aksi halde `nocturne-linux-x86_64.tar.gz` (AppImage önce `.AppImage` arar). Dosya yalnızca indirilir; kurulumu siz yaparsınız. Kurulu bir paketin yanında `.tar.gz` kopyası kullanıyorsanız güncelleyici paketi önerir.
+> **Linux'ta güncelleme:** Uygulama içi güncelleyici kurulumunuza uyan dosyayı indirir: Nocturne `dpkg`'de kayıtlıysa `.deb`, `rpm`'de kayıtlıysa `.rpm`, aksi halde `nocturne-linux-x86_64.tar.gz` (AppImage önce `.AppImage` arar). **Kur ve Yeniden Başlat** düğmesine tıkladığınızda Nocturne dosyayı kurar ve yeniden başlar: `.deb` dosyası `apt-get`, `.rpm` dosyası `dnf` (veya `rpm`) ile, parolanızı soran `pkexec` üzerinden kurulur. `.tar.gz` güncellemesi program dosyasını yerinde değiştirir ve yalnızca klasörüne yazılamıyorsa `pkexec` kullanır; paket yöneticinizin kurduğu bir kopyanın üzerine arşivden asla yazılmaz. AppImage gibi diğer dosyalar, kendiniz kurmanız için açılır. Kurulu bir paketin yanında `.tar.gz` kopyası kullanıyorsanız güncelleyici paketi önerir.
 
 **Kaldırma:** `sudo apt remove nocturne-deezer`, `sudo dnf remove nocturne-deezer` veya açtığınız arşivdeki `./uninstall.sh`. `~/.local/share/Nocturne` içindeki ayarlarınız ve önbelleğiniz silinmez.
 

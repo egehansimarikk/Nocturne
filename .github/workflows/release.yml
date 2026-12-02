@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Sürüm Numarası (örn: 0.2.4)'
+        description: 'Sürüm Numarası (örn: 0.2.5)'
         required: true
-        default: '0.2.4'
+        default: '0.2.5'
 
 permissions:
   contents: read
@@ -227,12 +227,12 @@ jobs:
             ## Nocturne v${{ needs.validate.outputs.version }}
 
             ### 🇬🇧 English — What's New
-            - **Gapless playback and background pre-buffering (Linux):** The next track is prepared in the background shortly before the current one ends, then starts without added silence. Tracks are no longer cut off just before the end, and MP3 encoder padding is trimmed when the file describes it. If the next track isn't ready in time, for example on a slow connection, it loads the normal way with a short pause.
-            - **Audio output hot-plug recovery (Linux):** If an external DAC or USB headphones are disconnected, Nocturne moves to the system default output and keeps your position and play/pause state. When your selected device is reconnected, it switches back automatically; with PipeWire this can take several seconds and include a brief silence. Because playback continues, music may start playing through your speakers.
-            - **Two-tier cover-art cache (Windows and Linux):** A size-limited memory and disk cache (up to 64 MB of decoded images in memory and 200 MB on disk) shows recently viewed covers immediately, downloads each cover only once when several rows need it, and keeps cover-art RAM and GPU memory from growing without limit. Covers cached by earlier versions are downloaded again once.
-            - **Smart update downloads (Linux):** The in-app updater detects whether Nocturne was installed with `dpkg` (`.deb`), with `rpm` (`.rpm`), or neither (`.tar.gz`), and downloads the matching file. You still install it yourself.
+            - **Progressive streaming and instant track start (Linux):** Playback begins once about 0.5 seconds of audio is decoded, instead of after the whole file has downloaded. The rest of the track is downloaded, decrypted and decoded in the background while it plays, staying about 20 seconds ahead, so skipping or pausing early no longer downloads the full file. Tracks reuse kept-alive HTTP connections to Deezer's servers, and seeking past the downloaded part requests that position directly with an HTTP `Range` request aligned to Deezer's 2048-byte encryption blocks. If the server doesn't accept `Range` requests, the track downloads straight through as before.
+            - **In-app update installation (Linux):** After downloading an update, Nocturne installs it and restarts. A `.deb` is installed with `apt-get` and an `.rpm` with `dnf` (or `rpm`), both through `pkexec`, which asks for your password. A `.tar.gz` update replaces the program file in place and uses `pkexec` only if its folder isn't writable; a copy installed by your package manager is never overwritten from an archive. Other file types are opened as before.
+            - **Window controls on GNOME Wayland (Linux):** On GNOME Wayland and other desktops that don't draw a title bar, Nocturne now shows its own minimize, maximize/restore and close buttons, and you can move the window by dragging the top bar and resize it from its edges. Desktops that draw their own title bar, such as KDE Plasma, keep it and don't get a second set of buttons.
+            - **GStreamer plugin check at startup (Linux):** Nocturne checks for the GStreamer media plugins it needs. If any are missing, a banner lists them and offers **Install Missing Packages**, which installs the right packages for your distribution through `pkexec` (`apt-get`, `dnf`, `pacman` or `zypper`). On other distributions, or if `pkexec` isn't available, the banner shows what to install yourself. Restart Nocturne after installing. **Don't Remind Me** hides the banner for good.
 
-            > **Updating from v0.2.3:** The updater in v0.2.3 still offers the `.deb` on every Linux distribution. If you use the `.rpm` or `.tar.gz`, download that file from **Assets** this time.
+            > **Updating from v0.2.4:** The updater in v0.2.4 downloads the right file but doesn't install it. Install v0.2.5 yourself this once; later updates install from within the app.
 
             #### Installation (Windows)
             1. Download **`Nocturne-Setup-v${{ needs.validate.outputs.version }}-win64.exe`** from the **Assets** section below.
@@ -249,12 +249,12 @@ jobs:
             ---
 
             ### 🇹🇷 Türkçe — Yenilikler
-            - **Kesintisiz çalma ve arka planda ön yükleme (Linux):** Sıradaki parça, çalan parça bitmeden kısa süre önce arka planda hazırlanır ve araya sessizlik eklenmeden başlar. Parçaların sonu artık erkenden kesilmez; MP3 kodlayıcı boşlukları da dosyada belirtilmişse kırpılır. Sıradaki parça zamanında hazır olmazsa (örneğin yavaş bağlantıda) kısa bir beklemeyle her zamanki gibi yüklenir.
-            - **Ses aygıtı tak-çıkar kurtarma (Linux):** Harici DAC veya USB kulaklık çıkarılırsa Nocturne sistemin varsayılan çıkışına geçer; parçadaki konumunuz ve oynat/duraklat durumunuz korunur. Seçtiğiniz aygıt yeniden takılınca otomatik olarak ona döner; PipeWire kullanılıyorsa bu birkaç saniye sürebilir ve kısa bir sessizlik olabilir. Çalma durmadığı için müzik hoparlörlerden devam edebilir.
-            - **İki katmanlı kapak görseli önbelleği (Windows ve Linux):** Boyutu sınırlı bellek ve disk önbelleği (bellekte en çok 64 MB çözülmüş görsel, diskte 200 MB), yakın zamanda görülen kapakları anında gösterir, aynı kapağı isteyen satırlar için tek indirme yapar ve kapak görsellerinin RAM ve GPU belleği kullanımının sınırsız büyümesini önler. Eski sürümlerin önbelleğe aldığı kapaklar bir kez yeniden indirilir.
-            - **Akıllı güncelleme indirme (Linux):** Uygulama içi güncelleyici, Nocturne'ün `dpkg` ile mi (`.deb`), `rpm` ile mi (`.rpm`) yoksa ikisi de olmadan mı (`.tar.gz`) kurulduğunu algılar ve uygun dosyayı indirir. Kurulumu yine siz yaparsınız.
+            - **Kademeli akış ve anında başlayan parçalar (Linux):** Çalma, dosyanın tamamı inmesini beklemeden yaklaşık 0,5 saniyelik ses çözülür çözülmez başlar. Parçanın geri kalanı çalarken arka planda indirilir, şifresi çözülür ve çözümlenir; indirme yaklaşık 20 saniye önde kalır, böylece parçayı erken geçtiğinizde veya duraklattığınızda dosyanın tamamı indirilmez. Parçalar Deezer sunucularına açık tutulan HTTP bağlantılarını yeniden kullanır; henüz inmemiş bir konuma atladığınızda o konum, Deezer'ın 2048 baytlık şifreleme bloklarına hizalı bir HTTP `Range` isteğiyle doğrudan istenir. Sunucu `Range` isteklerini kabul etmezse parça eskisi gibi baştan sona indirilir.
+            - **Uygulama içinden güncelleme kurulumu (Linux):** Nocturne indirdiği güncellemeyi kurar ve yeniden başlar. `.deb` dosyası `apt-get`, `.rpm` dosyası `dnf` (veya `rpm`) ile, parolanızı soran `pkexec` üzerinden kurulur. `.tar.gz` güncellemesi program dosyasını yerinde değiştirir ve yalnızca klasörüne yazılamıyorsa `pkexec` kullanır; paket yöneticinizin kurduğu bir kopyanın üzerine arşivden asla yazılmaz. Diğer dosya türleri eskisi gibi açılır.
+            - **GNOME Wayland'da pencere düğmeleri (Linux):** GNOME Wayland'da ve başlık çubuğu çizmeyen diğer masaüstlerinde Nocturne artık kendi küçült, ekranı kapla / geri al ve kapat düğmelerini gösterir; pencereyi üst çubuktan sürükleyerek taşıyabilir ve kenarlarından boyutlandırabilirsiniz. KDE Plasma gibi kendi başlık çubuğunu çizen masaüstleri onu korur ve ikinci bir düğme takımı görmez.
+            - **Açılışta GStreamer eklenti denetimi (Linux):** Nocturne gereken GStreamer medya eklentilerini denetler. Eksik varsa bir uyarı şeridi bunları listeler ve dağıtımınıza uygun paketleri `pkexec` üzerinden kuran **Eksik Paketleri Kur** düğmesini sunar (`apt-get`, `dnf`, `pacman` veya `zypper`). Diğer dağıtımlarda ya da `pkexec` yoksa şerit neyi elle kurmanız gerektiğini gösterir. Kurulumdan sonra Nocturne'ü yeniden başlatın. **Bir Daha Gösterme** şeridi kalıcı olarak gizler.
 
-            > **v0.2.3'ten güncelleme:** v0.2.3'teki güncelleyici her Linux dağıtımında hâlâ `.deb` dosyasını önerir. `.rpm` veya `.tar.gz` kullanıyorsanız bu seferlik uygun dosyayı **Assets** bölümünden indirin.
+            > **v0.2.4'ten güncelleme:** v0.2.4'teki güncelleyici doğru dosyayı indirir ama kurmaz. v0.2.5'i bu seferlik kendiniz kurun; sonraki güncellemeler uygulama içinden kurulur.
 
             #### Kurulum (Windows)
             1. Aşağıdaki **Assets** bölümünden **`Nocturne-Setup-v${{ needs.validate.outputs.version }}-win64.exe`** kurulum dosyasını indirin.
