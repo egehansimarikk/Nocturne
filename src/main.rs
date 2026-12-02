@@ -14,9 +14,13 @@ mod gapless;
 #[cfg(target_os = "linux")]
 mod linux_auth_window;
 #[cfg(target_os = "linux")]
+mod linux_deps;
+#[cfg(target_os = "linux")]
 mod mpris_linux;
 #[cfg(target_os = "linux")]
 mod output_recovery;
+#[cfg(target_os = "linux")]
+mod progressive_stream;
 #[cfg(target_os = "linux")]
 mod update_install;
 #[cfg(target_os = "linux")]
@@ -145,6 +149,10 @@ struct AppConfig {
     window_y: Option<f32>,
     #[serde(default)]
     window_maximized: bool,
+    /// Eksik GStreamer eklentisi uyarısı için "Bir daha gösterme" seçildi.
+    #[cfg(target_os = "linux")]
+    #[serde(default)]
+    linux_deps_warning_suppressed: bool,
 }
 
 impl Default for AppConfig {
@@ -174,6 +182,8 @@ impl Default for AppConfig {
             window_x: None,
             window_y: None,
             window_maximized: false,
+            #[cfg(target_os = "linux")]
+            linux_deps_warning_suppressed: false,
         }
     }
 }
@@ -454,6 +464,40 @@ pub enum BgTaskResult {
     LovedTrackIds(Vec<u64>),
     CoverResolved,
     AudioDevices(Vec<AudioOutputDevice>),
+    #[cfg(target_os = "linux")]
+    LinuxDepsChecked(linux_deps::DepsReport),
+    /// Kurulum sonucu ve ardından yapılan yeniden denetim.
+    #[cfg(target_os = "linux")]
+    LinuxDepsInstalled(
+        Result<(), update_install::InstallError>,
+        linux_deps::DepsReport,
+    ),
+}
+
+/// Eksik GStreamer eklentisi şeridinin durumu.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+struct LinuxDepsUi {
+    /// Son denetim; `None` = henüz sonuç yok.
+    report: Option<linux_deps::DepsReport>,
+    installing: bool,
+    error: Option<update_install::InstallError>,
+    /// Bu oturum için kapatıldı.
+    dismissed: bool,
+    /// Kalıcı olarak kapatıldı (yapılandırmaya kaydedilir).
+    suppressed: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxDepsUi {
+    fn banner_visible(&self) -> bool {
+        !self.dismissed
+            && !self.suppressed
+            && self
+                .report
+                .as_ref()
+                .is_some_and(|report| !report.is_satisfied())
+    }
 }
 
 pub struct NocturneApp {
@@ -576,6 +620,8 @@ pub struct NocturneApp {
     titlebar_drag_armed: bool,
     #[cfg(target_os = "linux")]
     audio_diag_revision: u64,
+    #[cfg(target_os = "linux")]
+    linux_deps: LinuxDepsUi,
 }
 
 impl NocturneApp {
@@ -670,6 +716,11 @@ impl NocturneApp {
 
         Self::spawn_home_tracks(bg_tx.clone());
         Self::spawn_device_scan(bg_tx.clone());
+        // Uyarı kalıcı olarak kapatıldıysa denetim de yapılmaz.
+        #[cfg(target_os = "linux")]
+        if !cfg.linux_deps_warning_suppressed {
+            Self::spawn_linux_deps_check(bg_tx.clone());
+        }
         thread::spawn(|| cover_cache::remove_legacy_cache(&data_dir().join("ArtworkCache")));
 
         let init_bands = cfg.eq_bands;
@@ -1194,6 +1245,22 @@ impl NocturneApp {
                                 app.output_devices = devs;
                                 should_notify = true;
                             }
+                            #[cfg(target_os = "linux")]
+                            BgTaskResult::LinuxDepsChecked(report) => {
+                                if !report.is_satisfied() {
+                                    eprintln!(
+                                        "[Nocturne Linux] Eksik GStreamer bileşenleri: {}",
+                                        report.missing_summary()
+                                    );
+                                }
+                                app.linux_deps.report = Some(report);
+                                should_notify = true;
+                            }
+                            #[cfg(target_os = "linux")]
+                            BgTaskResult::LinuxDepsInstalled(result, report) => {
+                                app.finish_linux_deps_install(result, report);
+                                should_notify = true;
+                            }
                         }
                     }
 
@@ -1473,6 +1540,11 @@ impl NocturneApp {
             titlebar_drag_armed: false,
             #[cfg(target_os = "linux")]
             audio_diag_revision: 0,
+            #[cfg(target_os = "linux")]
+            linux_deps: LinuxDepsUi {
+                suppressed: cfg.linux_deps_warning_suppressed,
+                ..LinuxDepsUi::default()
+            },
         }
     }
 
@@ -1481,6 +1553,243 @@ impl NocturneApp {
             let devs = AudioEngine::enumerate_output_devices();
             let _ = tx.send(BgTaskResult::AudioDevices(devs));
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_linux_deps_check(tx: Sender<BgTaskResult>) {
+        thread::spawn(move || {
+            let report = linux_deps::probe_system();
+            let _ = tx.send(BgTaskResult::LinuxDepsChecked(report));
+        });
+    }
+
+    /// Eksik paketleri `pkexec` ile kurar, ardından yeniden denetler.
+    #[cfg(target_os = "linux")]
+    fn install_linux_deps(&mut self) {
+        if self.linux_deps.installing {
+            return;
+        }
+        let Some(command) = self
+            .linux_deps
+            .report
+            .as_ref()
+            .and_then(|report| report.install_command.clone())
+        else {
+            return;
+        };
+        self.linux_deps.installing = true;
+        self.linux_deps.error = None;
+        let tx = self.bg_tx.clone();
+        thread::spawn(move || {
+            let result = linux_deps::install_missing(&command);
+            if let Err(error) = &result {
+                eprintln!("[Nocturne Linux] GStreamer paket kurulumu başarısız: {error:?}");
+            }
+            let report = linux_deps::probe_system();
+            let _ = tx.send(BgTaskResult::LinuxDepsInstalled(result, report));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn finish_linux_deps_install(
+        &mut self,
+        result: Result<(), update_install::InstallError>,
+        report: linux_deps::DepsReport,
+    ) {
+        self.linux_deps.installing = false;
+        let notice = match &result {
+            Ok(()) if report.is_satisfied() => Some(text(
+                self.language,
+                "Eksik paketler kuruldu. Değişikliklerin uygulanması için Nocturne'ü yeniden başlatın.",
+            )),
+            Ok(()) => Some(text(
+                self.language,
+                "Paketler kuruldu ancak bazı bileşenler hâlâ eksik.",
+            )),
+            Err(_) => None,
+        };
+        if let Some(notice) = notice {
+            self.action_notice = Some((notice, Instant::now()));
+        }
+        self.linux_deps.error = result.err();
+        self.linux_deps.report = Some(report);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_deps_error_message(&self, error: &update_install::InstallError) -> String {
+        match error {
+            update_install::InstallError::PkexecMissing => {
+                text(self.language, "pkexec bulunamadı; paketleri elle kurun.")
+            }
+            other => self.install_error_message(other),
+        }
+    }
+
+    /// Üst çubuğun altındaki eksik GStreamer eklentisi uyarı şeridi.
+    #[cfg(target_os = "linux")]
+    fn render_linux_deps_banner(
+        &self,
+        pal: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        use gpui::{Animation, AnimationExt, Transformation, percentage};
+
+        if !self.linux_deps.banner_visible() {
+            return None;
+        }
+        let report = self.linux_deps.report.as_ref()?;
+        let lang = self.language;
+        let installing = self.linux_deps.installing;
+        let failed = self.linux_deps.error.is_some();
+        let can_install = report.install_command.is_some();
+        let fg = rgb(pal.on_warning_container);
+
+        let detail = if let Some(error) = &self.linux_deps.error {
+            self.linux_deps_error_message(error)
+        } else if installing {
+            text(lang, "Paketler kuruluyor; yetki penceresini onaylayın.")
+        } else if can_install {
+            text(
+                lang,
+                "Müzik çalma için gerekli medya eklentileri eksik; dağıtımınıza uygun paketler tek tıkla kurulabilir.",
+            )
+        } else if report.manager.is_some() {
+            format!(
+                "{} {}",
+                text(lang, "Eksik paketleri şu komutla kurun:"),
+                report.manual_hint()
+            )
+        } else {
+            format!(
+                "{} {}",
+                text(
+                    lang,
+                    "Dağıtımınızın paket yöneticisiyle şu paketleri kurun:"
+                ),
+                report.manual_hint()
+            )
+        };
+
+        let install_action = if installing {
+            Some(
+                div()
+                    .id("linux-deps-installing")
+                    .h(px(ui::kit::ControlSize::Small.height()))
+                    .px(px(12.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(rgb(pal.surface_high))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(12.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(pal.text_primary))
+                    .child(
+                        lucide_icon("loader-circle", 14.0, rgb(pal.text_primary)).with_animation(
+                            "linux-deps-spinner",
+                            Animation::new(Duration::from_millis(900)).repeat(),
+                            |icon, delta| {
+                                icon.with_transformation(Transformation::rotate(percentage(delta)))
+                            },
+                        ),
+                    )
+                    .child(text(lang, "Kuruluyor..."))
+                    .into_any_element(),
+            )
+        } else if can_install {
+            Some(
+                ui::kit::button(
+                    "linux-deps-install",
+                    ui::kit::ButtonVariant::Filled,
+                    ui::kit::ControlSize::Small,
+                    Some(if failed { "refresh-cw" } else { "download" }),
+                    text(
+                        lang,
+                        if failed {
+                            "Kurulumu Tekrar Dene"
+                        } else {
+                            "Eksik Paketleri Kur"
+                        },
+                    ),
+                    pal,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.install_linux_deps();
+                    cx.notify();
+                }))
+                .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let banner = div()
+            .id("linux-deps-banner")
+            .mx(px(ui::PANE_GAP))
+            .mb(px(ui::PANE_GAP))
+            .px(px(14.0))
+            .py(px(10.0))
+            .flex_shrink_0()
+            .rounded(px(12.0))
+            .bg(rgb(pal.warning_container))
+            .text_color(fg)
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .child(lucide_icon("triangle-alert", 18.0, fg))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(format!(
+                                "{} {}",
+                                text(lang, "Eksik GStreamer bileşenleri:"),
+                                report.missing_summary()
+                            )),
+                    )
+                    .child(div().text_size(px(11.5)).child(detail)),
+            )
+            .children(install_action)
+            .child(
+                ui::kit::button(
+                    "linux-deps-dismiss",
+                    ui::kit::ButtonVariant::Text,
+                    ui::kit::ControlSize::Small,
+                    None,
+                    text(lang, "Kapat"),
+                    pal,
+                )
+                .text_color(fg)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.linux_deps.dismissed = true;
+                    cx.notify();
+                })),
+            )
+            .child(
+                ui::kit::button(
+                    "linux-deps-suppress",
+                    ui::kit::ButtonVariant::Text,
+                    ui::kit::ControlSize::Small,
+                    None,
+                    text(lang, "Bir Daha Gösterme"),
+                    pal,
+                )
+                .text_color(fg)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.linux_deps.suppressed = true;
+                    this.save_config();
+                    cx.notify();
+                })),
+            );
+        Some(banner.into_any_element())
     }
 
     /// Henüz çizilmeyen parçaların kapaklarını önceden yükletir.
@@ -1674,6 +1983,8 @@ impl NocturneApp {
                 .last_window_bounds
                 .map(|bounds| bounds.origin.y.as_f32()),
             window_maximized: self.last_window_maximized,
+            #[cfg(target_os = "linux")]
+            linux_deps_warning_suppressed: self.linux_deps.suppressed,
         }
     }
 
@@ -4167,6 +4478,10 @@ impl Render for NocturneApp {
             self.track_list_scrollbar_metrics();
         let show_track_list_scrollbar = scrollbar_max_offset > 0.0 || self.tracks.len() > 10;
         let update_action_label = self.update_action_label(&self.updater_state);
+        #[cfg(target_os = "linux")]
+        let deps_banner = self.render_linux_deps_banner(&pal, cx);
+        #[cfg(not(target_os = "linux"))]
+        let deps_banner: Option<gpui::AnyElement> = None;
 
         div()
             .id("nocturne-root")
@@ -4564,6 +4879,8 @@ impl Render for NocturneApp {
                 });
                 top_bar
             })
+            // EKSİK LİNUX MEDYA BAĞIMLILIKLARI UYARISI
+            .children(deps_banner)
             // ARAMA GEÇMİŞİ HIZLI ERİŞİM
             .when(!self.search_history.is_empty(), |root| {
                 root.child(

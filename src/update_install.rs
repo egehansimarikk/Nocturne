@@ -16,7 +16,7 @@ const PACKAGED_BINARY: &str = "/usr/bin/nocturne";
 const TARBALL_BINARY: &str = "nocturne-linux-x86_64/nocturne";
 /// Root olarak çalışacak araçlar yalnızca bu dizinlerde aranır; kullanıcının
 /// `PATH` değişkenine eklenmiş bir `apt-get` yükseltilmiş yetkiyle çalışmamalı.
-const SYSTEM_BIN_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+pub(crate) const SYSTEM_BIN_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 /// Korumalı bir dizindeki ikiliyi root olarak değiştirir. Yeni dosya hedefin
 /// yanına yazılıp `mv` ile yerine alınır; hedef hiçbir an yarım kalmaz.
 /// `$1`: yeni ikili, `$2`: hedef. Yollar kabuk metnine gömülmez.
@@ -101,7 +101,7 @@ pub struct CommandSpec {
 }
 
 impl CommandSpec {
-    fn new<I>(program: &Path, args: I, elevated: bool) -> Self
+    pub(crate) fn new<I>(program: &Path, args: I, elevated: bool) -> Self
     where
         I: IntoIterator,
         I::Item: Into<OsString>,
@@ -253,7 +253,7 @@ fn classify_failure(elevated: bool, code: Option<i32>, output: &str) -> InstallE
 
 /// Çıktı boru yerine dosyaya yazılır: kurulum sürerken uygulama kapatılırsa
 /// paket yöneticisi kırık boru yüzünden yarıda kesilmez.
-fn run_command(spec: &CommandSpec, log_path: &Path) -> Result<(), InstallError> {
+pub(crate) fn run_command(spec: &CommandSpec, log_path: &Path) -> Result<(), InstallError> {
     let io_error = |error: std::io::Error| InstallError::Failed(error.to_string());
     let log = fs::File::create(log_path).map_err(io_error)?;
     let status = Command::new(&spec.program)
@@ -350,18 +350,21 @@ fn execute(plan: &InstallPlan, log_dir: &Path) -> Result<PathBuf, InstallError> 
 }
 
 /// Yalnızca kullanıcının erişebildiği geçici dizin; kapsam bitince silinir.
-struct WorkDir(PathBuf);
+pub(crate) struct WorkDir(PathBuf);
 
 impl WorkDir {
     fn create() -> std::io::Result<Self> {
+        Self::create_named("nocturne-update")
+    }
+
+    /// `prefix` ile başlayan yeni bir dizin oluşturur.
+    pub(crate) fn create_named(prefix: &str) -> std::io::Result<Self> {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos());
         for attempt in 0..16u32 {
-            let path = std::env::temp_dir().join(format!(
-                "nocturne-update-{}-{nanos}-{attempt}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir()
+                .join(format!("{prefix}-{}-{nanos}-{attempt}", std::process::id()));
             // Var olan bir dizin kullanılmaz: başkası önceden oluşturmuş olabilir.
             match fs::DirBuilder::new().mode(0o700).create(&path) {
                 Ok(()) => return Ok(Self(path)),
@@ -370,6 +373,10 @@ impl WorkDir {
             }
         }
         Err(ErrorKind::AlreadyExists.into())
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
     }
 }
 
