@@ -855,6 +855,17 @@ impl NocturneApp {
                                             self.language,
                                             "En güncel Nocturne sürümünü kullanıyorsun.",
                                         ),
+                                        #[cfg(target_os = "linux")]
+                                        UpdateCheckState::Available(info)
+                                            if info.system_managed =>
+                                        {
+                                            format!(
+                                                "{} v{}\n{}",
+                                                text(self.language, "Yeni sürüm mevcut:"),
+                                                info.latest_version,
+                                                text(self.language, crate::RPM_OSTREE_UPDATE_HINT)
+                                            )
+                                        }
                                         UpdateCheckState::Available(info) => format!(
                                             "{} v{} — {}",
                                             text(self.language, "Yeni sürüm mevcut:"),

@@ -3,7 +3,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, PropMode};
 
-const ICON_PNG: &[u8] = include_bytes!("../assets/nocturne.png");
+pub const ICON_PNG: &[u8] = include_bytes!("../assets/nocturne.png");
 
 pub fn apply_window_icon(window: &Window) {
     let Ok(handle) = HasWindowHandle::window_handle(window) else {

@@ -3817,6 +3817,7 @@ impl NocturneApp {
                 ),
                 &path.display().to_string(),
             ),
+            InstallError::ImmutableSystem => text(self.language, RPM_OSTREE_UPDATE_HINT),
             InstallError::Failed(detail) => {
                 with_detail(text(self.language, "Kurulum başarısız:"), detail)
             }
@@ -6698,9 +6699,31 @@ fn register_windows_app_identity() {
     });
 }
 
+/// rpm-ostree ile katmanlanmış kopya uygulama içinden güncellenmez (i18n anahtarı).
+#[cfg(target_os = "linux")]
+const RPM_OSTREE_UPDATE_HINT: &str = "Bu kopya rpm-ostree ile kuruldu; güncellemek için `rpm-ostree upgrade` çalıştırın ya da .tar.gz arşivini ./install.sh ile kurun.";
+
+/// v0.2.5 güncelleyicisinin eski `~/.local/bin/nocturne` yoluna kurduğu kopyayı
+/// bir kez `nocturne-deezer` adına ve masaüstü girdisine taşır.
+#[cfg(target_os = "linux")]
+fn spawn_legacy_install_migration() {
+    let (Ok(exe), Some(home)) = (std::env::current_exe(), dirs::home_dir()) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        match update_install::migrate_legacy_user_install(&exe, &home, linux_icon::ICON_PNG) {
+            Ok(true) => eprintln!("[Updater] Eski kurulum nocturne-deezer adına taşındı."),
+            Ok(false) => {}
+            Err(error) => eprintln!("[Updater] Eski kurulum taşınamadı: {error}"),
+        }
+    });
+}
+
 fn main() {
     #[cfg(windows)]
     register_windows_app_identity();
+    #[cfg(target_os = "linux")]
+    spawn_legacy_install_migration();
 
     let app = gpui_platform::application().with_assets(NocturneAssets);
 
@@ -6746,7 +6769,7 @@ fn main() {
         let window_handle = cx
             .open_window(
                 WindowOptions {
-                    app_id: Some("nocturne".into()),
+                    app_id: Some("nocturne-deezer".into()),
                     window_bounds: Some(window_bounds),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Nocturne".into()),

@@ -749,6 +749,18 @@ pub fn text(language: LanguageSetting, key: &str) -> String {
             "このコピーはパッケージマネージャー管理のため、アーカイブは適用されませんでした:",
             "此副本由软件包管理器管理，未应用压缩包：",
         ],
+        "Bu kopya rpm-ostree ile kuruldu; güncellemek için `rpm-ostree upgrade` çalıştırın ya da .tar.gz arşivini ./install.sh ile kurun." => [
+            "Bu kopya rpm-ostree ile kuruldu; güncellemek için `rpm-ostree upgrade` çalıştırın ya da .tar.gz arşivini ./install.sh ile kurun.",
+            "This copy was installed with rpm-ostree. To update it, run `rpm-ostree upgrade`, or install the .tar.gz archive with ./install.sh.",
+            "Diese Kopie wurde mit rpm-ostree installiert. Führe zum Aktualisieren `rpm-ostree upgrade` aus oder installiere das .tar.gz-Archiv mit ./install.sh.",
+            "Cette copie a été installée avec rpm-ostree. Pour la mettre à jour, lancez `rpm-ostree upgrade` ou installez l’archive .tar.gz avec ./install.sh.",
+            "Esta copia se instaló con rpm-ostree. Para actualizarla, ejecuta `rpm-ostree upgrade` o instala el archivo .tar.gz con ./install.sh.",
+            "Эта копия установлена через rpm-ostree. Чтобы обновить её, выполните `rpm-ostree upgrade` или установите архив .tar.gz через ./install.sh.",
+            "Bu nüsxə rpm-ostree ilə quraşdırılıb. Yeniləmək üçün `rpm-ostree upgrade` işə salın və ya .tar.gz arxivini ./install.sh ilə quraşdırın.",
+            "ثُبِّتت هذه النسخة باستخدام rpm-ostree. لتحديثها شغّل `rpm-ostree upgrade` أو ثبّت أرشيف ‎.tar.gz باستخدام ‎./install.sh.",
+            "このコピーは rpm-ostree でインストールされています。更新するには `rpm-ostree upgrade` を実行するか、.tar.gz アーカイブを ./install.sh でインストールしてください。",
+            "此副本通过 rpm-ostree 安装。要更新，请运行 `rpm-ostree upgrade`，或使用 ./install.sh 安装 .tar.gz 压缩包。",
+        ],
         "Kurulum başarısız:" => [
             "Kurulum başarısız:",
             "Installation failed:",

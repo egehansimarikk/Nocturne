@@ -1721,6 +1721,10 @@ pub struct ReleaseUpdateInfo {
     pub asset_size: Option<u64>,
     pub release_url: String,
     pub release_notes: String,
+    /// Değişmez sistemde `rpm-ostree` ile katmanlanmış paket: uygulama içinden
+    /// güncellenmez, `rpm-ostree upgrade` gerekir.
+    #[cfg(target_os = "linux")]
+    pub system_managed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1993,7 +1997,11 @@ impl UpdateChecker {
             .trim()
             .to_string();
 
-        let asset = select_installer_asset(&json, &platform_asset_priorities());
+        #[cfg(target_os = "linux")]
+        let (priorities, system_managed) = linux_platform_asset_priorities();
+        #[cfg(not(target_os = "linux"))]
+        let priorities = platform_asset_priorities();
+        let asset = select_installer_asset(&json, &priorities);
         let download_url = asset
             .as_ref()
             .map(|(url, _, _)| url.clone())
@@ -2006,6 +2014,8 @@ impl UpdateChecker {
             asset_size: asset.and_then(|(_, _, size)| size),
             release_url,
             release_notes,
+            #[cfg(target_os = "linux")]
+            system_managed,
         })
     }
 }
@@ -2051,7 +2061,21 @@ enum InstallKind {
     Deb,
     Rpm,
     /// `.tar.gz` / elle kurulum: hiçbir paket yöneticisinde kayıtlı değil.
+    /// Değişmez (atomic) sistemlerde ve `~/.local/bin` kurulumlarında da budur.
     Tarball,
+    /// Değişmez sistemde `/usr` altındaki ikili (`rpm-ostree install` ile
+    /// katmanlanmış paket). Salt okunur; uygulama içinden güncellenmez.
+    AtomicLayered,
+}
+
+/// Çalışan kopyanın bulunduğu sistem; testlerde elle verilir.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, Default)]
+struct InstallHost<'a> {
+    /// Bkz. [`update_install::is_atomic_system`].
+    atomic: bool,
+    exe: Option<&'a Path>,
+    home: Option<&'a Path>,
 }
 
 /// Sistemde bulunan paket araçları (kurulum türünden bağımsız).
@@ -2075,10 +2099,27 @@ const PROJECT_HOMEPAGE: &str = "https://github.com/egehansimarikk/Nocturne";
 #[cfg(target_os = "linux")]
 fn detect_install_kind(
     appimage: Option<&std::ffi::OsStr>,
+    host: InstallHost<'_>,
     query: impl Fn(&str, &[&str]) -> Option<String>,
 ) -> InstallKind {
     if appimage.is_some_and(|value| !value.is_empty()) {
         return InstallKind::AppImage;
+    }
+    // Kullanıcı alanı kurulumu, yanında bir paket kurulu olsa da kendi arşiviyle
+    // güncellenir.
+    if let (Some(exe), Some(home)) = (host.exe, host.home)
+        && exe.starts_with(update_install::user_bin_dir(home))
+    {
+        return InstallKind::Tarball;
+    }
+    if host.atomic {
+        let in_system_usr =
+            host.exe.is_some_and(|exe| exe.starts_with("/usr") && !exe.starts_with("/usr/local"));
+        return if in_system_usr {
+            InstallKind::AtomicLayered
+        } else {
+            InstallKind::Tarball
+        };
     }
 
     // Çıktı: "<istek> <hata> <durum>\t<ana sayfa>". Kaldırılıp ayarları kalan
@@ -2163,15 +2204,28 @@ fn linux_asset_priorities(kind: InstallKind, tools: PackageTools) -> Vec<AssetMa
         InstallKind::Rpm => vec![rpm, tarball],
         // Elle kurulumun yanına paket kurmak ikinci bir kopya oluşturur.
         InstallKind::Tarball => vec![tarball],
+        // Hiçbir dosya indirilmez; sürüm sayfası açılır ve rpm-ostree önerilir.
+        InstallKind::AtomicLayered => Vec::new(),
     }
 }
 
 /// Paket yöneticisini sorgular; yalnızca arka plan iş parçacığından çağrılır.
+/// İkinci değer: kopya `rpm-ostree` ile yönetiliyor.
 #[cfg(target_os = "linux")]
-fn platform_asset_priorities() -> Vec<AssetMatcher> {
+fn linux_platform_asset_priorities() -> (Vec<AssetMatcher>, bool) {
     let appimage = std::env::var_os("APPIMAGE");
-    let kind = detect_install_kind(appimage.as_deref(), run_package_query);
-    linux_asset_priorities(kind, installed_package_tools())
+    let exe = std::env::current_exe().ok();
+    let home = dirs::home_dir();
+    let host = InstallHost {
+        atomic: update_install::host_is_atomic(),
+        exe: exe.as_deref(),
+        home: home.as_deref(),
+    };
+    let kind = detect_install_kind(appimage.as_deref(), host, run_package_query);
+    (
+        linux_asset_priorities(kind, installed_package_tools()),
+        kind == InstallKind::AtomicLayered,
+    )
 }
 
 #[cfg(windows)]
@@ -2477,7 +2531,7 @@ mod updater_tests {
 
         /// `installed`: (sorgu aracı, paket adı, başarılı sorgunun çıktısı).
         fn detect(installed: &[(&str, &str, &str)]) -> InstallKind {
-            detect_install_kind(None, |program, args| {
+            detect_install_kind(None, InstallHost::default(), |program, args| {
                 let package = *args.last()?;
                 installed
                     .iter()
@@ -2491,13 +2545,18 @@ mod updater_tests {
 
         #[test]
         fn appimage_variable_wins_without_querying_package_managers() {
-            let kind = detect_install_kind(Some(OsStr::new("/tmp/Nocturne.AppImage")), |_, _| {
-                panic!("paket yöneticisi sorgulanmamalı")
-            });
+            let atomic = InstallHost {
+                atomic: true,
+                ..InstallHost::default()
+            };
+            let kind =
+                detect_install_kind(Some(OsStr::new("/tmp/Nocturne.AppImage")), atomic, |_, _| {
+                    panic!("paket yöneticisi sorgulanmamalı")
+                });
             assert_eq!(kind, InstallKind::AppImage);
 
             // Boş değişken yok sayılır.
-            let kind = detect_install_kind(Some(OsStr::new("")), |_, _| None);
+            let kind = detect_install_kind(Some(OsStr::new("")), InstallHost::default(), |_, _| None);
             assert_eq!(kind, InstallKind::Tarball);
         }
 
@@ -2526,6 +2585,48 @@ mod updater_tests {
                 InstallKind::Deb
             );
             assert_eq!(detect(&[]), InstallKind::Tarball);
+        }
+
+        #[test]
+        fn user_space_and_atomic_installs_use_the_tarball() {
+            let home = Path::new("/home/u");
+            let host = |atomic, exe: &'static str| InstallHost {
+                atomic,
+                exe: Some(Path::new(exe)),
+                home: Some(home),
+            };
+            let rpm_installed = |program: &str, args: &[&str]| {
+                (program == "rpm" && args.last() == Some(&"nocturne-deezer"))
+                    .then(|| "https://github.com/egehansimarikk/Nocturne".to_string())
+            };
+            for exe in [
+                "/home/u/.local/bin/nocturne-deezer",
+                "/home/u/.local/bin/nocturne",
+            ] {
+                for atomic in [false, true] {
+                    // Paket de kurulu olsa ~/.local kopyası arşivle güncellenir.
+                    let kind = detect_install_kind(None, host(atomic, exe), rpm_installed);
+                    assert_eq!(kind, InstallKind::Tarball, "{exe} {atomic}");
+                }
+            }
+            for exe in ["/var/home/u/Apps/nocturne-deezer", "/usr/local/bin/nocturne-deezer"] {
+                let kind = detect_install_kind(None, host(true, exe), rpm_installed);
+                assert_eq!(kind, InstallKind::Tarball, "{exe}");
+            }
+            let layered = detect_install_kind(
+                None,
+                host(true, "/usr/bin/nocturne-deezer"),
+                |_, _| panic!("değişmez sistemde paket yöneticisi sorgulanmamalı"),
+            );
+            assert_eq!(layered, InstallKind::AtomicLayered);
+            // Değişmez olmayan sistemde paket kurulumu eskisi gibi algılanır.
+            let kind = detect_install_kind(None, host(false, "/usr/bin/nocturne-deezer"), rpm_installed);
+            assert_eq!(kind, InstallKind::Rpm);
+        }
+
+        #[test]
+        fn layered_install_never_downloads_an_asset() {
+            assert_eq!(select(InstallKind::AtomicLayered, BOTH_TOOLS, &[APPIMAGE, DEB, RPM, TAR]), None);
         }
 
         #[test]
