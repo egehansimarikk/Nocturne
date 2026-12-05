@@ -18,28 +18,36 @@ trap 'rm -rf "$WORK"' EXIT
 MAINTAINER="egehansimarikk <egehansimarikk@users.noreply.github.com>"
 HOMEPAGE="https://github.com/egehansimarikk/Nocturne"
 SUMMARY="Native Deezer desktop client"
-# Debian/Ubuntu depolarında ilgisiz bir "nocturne" paketi var; paket adı ondan farklı
-# olmalı. İkili, .desktop ve simge adları "nocturne" olarak kalır.
+# Debian/Ubuntu depolarında ilgisiz bir "nocturne" paketi var; paket, ikili,
+# .desktop ve simge adları ondan farklı olmalı. Wayland app_id'si de bu addır.
 PKG_NAME="nocturne-deezer"
+APP_NAME="nocturne-deezer"
+DESKTOP="$LINUX_DIR/$APP_NAME.desktop"
 
-desktop-file-validate "$LINUX_DIR/nocturne.desktop"
+desktop-file-validate "$DESKTOP"
 
 # ---------------------------------------------------------------- tar.gz
 TAR_NAME="nocturne-linux-x86_64"
 TAR_ROOT="$WORK/tar/$TAR_NAME"
 mkdir -p "$TAR_ROOT"
-install -m 755 "$BINARY" "$TAR_ROOT/nocturne"
+install -m 755 "$BINARY" "$TAR_ROOT/$APP_NAME"
+# Yalnızca eski sürümler için: v0.2.5 güncelleyicisi arşivden yalnızca
+# "$TAR_NAME/nocturne" üyesini açar. Sabit bağ yer kaplamaz; --sort=name ile
+# "nocturne" önce gelir ve verinin kendisini taşır, bu yüzden tek başına açılabilir.
+ln "$TAR_ROOT/$APP_NAME" "$TAR_ROOT/nocturne"
 install -m 755 "$LINUX_DIR/install.sh" "$LINUX_DIR/uninstall.sh" "$TAR_ROOT/"
-install -m 644 "$LINUX_DIR/nocturne.desktop" "$ROOT/assets/nocturne.png" \
-    "$ROOT/README.md" "$ROOT/LICENSE.md" "$TAR_ROOT/"
+install -m 644 "$DESKTOP" "$TAR_ROOT/$APP_NAME.desktop"
+install -m 644 "$ROOT/assets/nocturne.png" "$TAR_ROOT/$APP_NAME.png"
+install -m 644 "$ROOT/README.md" "$ROOT/LICENSE.md" "$TAR_ROOT/"
 tar -C "$WORK/tar" --sort=name --owner=0 --group=0 --numeric-owner \
     -czf "$OUT/$TAR_NAME.tar.gz" "$TAR_NAME"
 
 # ------------------------------------------- .deb ve .rpm ortak dosya ağacı
 FS="$WORK/fs"
-install -Dm 755 "$BINARY" "$FS/usr/bin/nocturne"
-install -Dm 644 "$LINUX_DIR/nocturne.desktop" "$FS/usr/share/applications/nocturne.desktop"
-install -Dm 644 "$ROOT/assets/nocturne.png" "$FS/usr/share/icons/hicolor/256x256/apps/nocturne.png"
+# Yalnızca /usr/bin ve /usr/share (asla /opt): rpm-ostree ile katmanlanabilir.
+install -Dm 755 "$BINARY" "$FS/usr/bin/$APP_NAME"
+install -Dm 644 "$DESKTOP" "$FS/usr/share/applications/$APP_NAME.desktop"
+install -Dm 644 "$ROOT/assets/nocturne.png" "$FS/usr/share/icons/hicolor/256x256/apps/$APP_NAME.png"
 install -Dm 644 "$ROOT/README.md" "$FS/usr/share/doc/$PKG_NAME/README.md"
 install -Dm 644 "$ROOT/LICENSE.md" "$FS/usr/share/doc/$PKG_NAME/copyright"
 
@@ -52,7 +60,7 @@ mkdir -p "$DEB_ROOT/DEBIAN"
 # (ör. Ubuntu 24.04'te libgtk-3-0t64), elle tahmin etme.
 mkdir -p "$WORK/shlibs/debian"
 printf 'Source: %s\n\nPackage: %s\nArchitecture: amd64\n' "$PKG_NAME" "$PKG_NAME" > "$WORK/shlibs/debian/control"
-SHLIBS="$(cd "$WORK/shlibs" && dpkg-shlibdeps -O "$DEB_ROOT/usr/bin/nocturne" | sed -n 's/^shlibs:Depends=//p')"
+SHLIBS="$(cd "$WORK/shlibs" && dpkg-shlibdeps -O "$DEB_ROOT/usr/bin/$APP_NAME" | sed -n 's/^shlibs:Depends=//p')"
 
 for pattern in 'libgtk-3-0(t64)?' 'libwebkit2gtk-4\.1-0' 'libsoup-3\.0-0' 'libjavascriptcoregtk-4\.1-0'; do
     if ! grep -Eq "(^|, )${pattern}( |,|$)" <<< "$SHLIBS"; then
@@ -115,9 +123,9 @@ mkdir -p %{buildroot}
 cp -a "$FS/." %{buildroot}/
 
 %files
-/usr/bin/nocturne
-/usr/share/applications/nocturne.desktop
-/usr/share/icons/hicolor/256x256/apps/nocturne.png
+/usr/bin/$APP_NAME
+/usr/share/applications/$APP_NAME.desktop
+/usr/share/icons/hicolor/256x256/apps/$APP_NAME.png
 %dir /usr/share/doc/$PKG_NAME
 /usr/share/doc/$PKG_NAME/README.md
 /usr/share/doc/$PKG_NAME/copyright
@@ -141,6 +149,22 @@ check "deb sürümü" "$(dpkg-deb -f "$DEB" Version)" "$VERSION"
 check "deb mimarisi" "$(dpkg-deb -f "$DEB" Architecture)" "amd64"
 check "rpm sürümü" "$(rpm -qp --qf '%{VERSION}' "$RPM")" "$VERSION"
 check "rpm mimarisi" "$(rpm -qp --qf '%{ARCH}' "$RPM")" "x86_64"
+
+# Arşiv, kendi kendini kuran kullanıcı alanı paketidir.
+TAR_LIST="$(tar -tzf "$OUT/$TAR_NAME.tar.gz")"
+for member in "$APP_NAME" nocturne "$APP_NAME.desktop" "$APP_NAME.png" install.sh uninstall.sh; do
+    grep -qx "$TAR_NAME/$member" <<< "$TAR_LIST" \
+        || { echo "::error::tar.gz içinde eksik: $TAR_NAME/$member" >&2; exit 1; }
+done
+
+# Paketler yalnızca /usr/bin ve /usr/share altına kurulmalı (rpm-ostree katmanlama).
+check_paths() {
+    local bad
+    bad="$(grep -Ev '^/usr/(bin|share)(/|$)|^/usr/?$|^/?$' <<< "$2" || true)"
+    [[ -z "$bad" ]] || { echo "::error::$1 beklenmeyen yol kuruyor: $bad" >&2; exit 1; }
+}
+check_paths "rpm" "$(rpm -qlp "$RPM")"
+check_paths "deb" "$(dpkg-deb -c "$DEB" | awk '{print $NF}' | sed 's#^\.##; s#/$##')"
 
 echo "== deb bağımlılıkları"; dpkg-deb -f "$DEB" Depends
 echo "== rpm bağımlılıkları"; rpm -qp --requires "$RPM"

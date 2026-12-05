@@ -44,7 +44,7 @@ impl MprisRoot {
 
     #[zbus(property)]
     fn desktop_entry(&self) -> String {
-        "nocturne".to_string()
+        "nocturne-deezer".to_string()
     }
 
     #[zbus(property)]

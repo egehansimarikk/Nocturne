@@ -27,7 +27,8 @@ Packaging:
 - `.github/workflows/release.yml` runs on a `v*` tag (or manual dispatch). `installer/check-version.sh` first requires the tag, `installer/nocturne.iss`, `Cargo.toml` and `Cargo.lock` to agree on the version. The release is published only if both platform builds succeed.
 - Windows: Inno Setup installer from `installer/nocturne.iss`.
 - Linux: `installer/linux/package.sh <version>` builds `.tar.gz`, `.deb` and `.rpm` (built on `ubuntu-24.04`, so glibc 2.39 or newer).
-- `installer/linux/` also holds `install.sh` (`--system` for `/usr/local`, otherwise `~/.local`), `uninstall.sh` and the `.desktop` file. `dist/nocturne-linux-x86_64/` is a hand-assembled tarball layout made of these plus the release binary.
+- The binary, `.desktop` file, icon, Wayland app_id and MPRIS DesktopEntry are all named `nocturne-deezer` (Debian has an unrelated `nocturne`). `.deb`/`.rpm` install only under `/usr/bin` and `/usr/share`, so the `.rpm` can be layered with `rpm-ostree`; `package.sh` checks this.
+- `nocturne-linux-x86_64.tar.gz` is a self-installing user-space bundle: `nocturne-deezer`, a `nocturne` hardlink (only so v0.2.5 updaters, which extract just that member, keep working), `nocturne-deezer.desktop`, `nocturne-deezer.png`, an idempotent `install.sh` (`~/.local` by default, `--system` for `/usr/local`) and `uninstall.sh`. Keep the asset name and top folder: old updaters match them exactly.
 
 ## Architecture
 
@@ -41,6 +42,8 @@ Both variants must expose the same public API used by `main.rs` and `settings_mo
 ### The audio path is fundamentally different per OS
 - **Windows:** a hidden WebView2 instance (`webview2-com`) runs the real Deezer web player, which handles DRM. `audio_engine.rs` then captures that process's output with WASAPI *application loopback*, applies the 10-band biquad EQ, preamp, spatial DSP and a soft limiter, and renders to the chosen device (Shared monitor or Exclusive bridge). The worker retries in a loop and falls back from Exclusive to Shared when it fails.
 - **Linux:** a WebKitGTK webview handles the Deezer session and API (`/get_url` for media URLs). `audio_engine_linux.rs` downloads the stream itself, decrypts it (Blowfish-CBC with a per-track key derived from MD5), decodes with symphonia (FLAC/MP3), resamples, applies the DSP, and plays through cpal. Sample rate and bit depth are user-selectable. Login runs in a separate GTK window (`linux_auth_window.rs`), and the ARL and cookies persist under the data dir in `WebViewLinux/`.
+
+Linux self-update (`integrations.rs` picks the asset, `update_install.rs` installs it): on atomic systems (`/run/ostree-booted`, or `ID=koon-os` in `/etc/os-release`) and for any copy in `~/.local/bin`, only the `.tar.gz` is used. It updates the binary atomically and refreshes the `~/.local/share` desktop entry and icon, without sudo. A copy under `/usr` on an atomic system (layered with rpm-ostree) is never updated in-app. A legacy `~/.local/bin/nocturne` is moved to `nocturne-deezer` (by the updater, or once at startup).
 
 Linux output hot-plug recovery: `output_recovery.rs` is the pure state machine (retry backoff, fallback to default, return to the preferred device), driven by `AudioEngine::service_output` from the bridge loop. Detect device presence from `/proc/asound/cards`, never from cpal enumeration: `output_devices()` opens each PCM and silently skips busy ones, including the one in use. PipeWire keeps a card busy while a `default` stream is routed to it and releases it about 5 s after the stream closes, which is why the supervisor may close the fallback once to reclaim the preferred device. cpal error callbacks must not change play/pause state.
 

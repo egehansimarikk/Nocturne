@@ -67,7 +67,7 @@ For example, Ubuntu 24.04 meets this requirement; Ubuntu 22.04 and Debian 12 do 
 
 > **Upgrading from v0.2.2 or earlier:** The `.deb` and `.rpm` packages used to be called `nocturne`. If you installed one of them, remove it once before installing the new package (`sudo apt remove nocturne` or `sudo dnf remove nocturne`); otherwise the installation fails because both contain `/usr/bin/nocturne`. Your settings and cache are kept.
 >
-> The unrelated `nocturne` package in Debian-based repositories also installs `/usr/bin/nocturne`, so it cannot be installed at the same time as `nocturne-deezer`. Before removing `nocturne`, check which one is installed with `dpkg -s nocturne` (Debian-based) or `rpm -qi nocturne` (Fedora); our package lists `egehansimarikk` as maintainer or packager.
+> Debian-based repositories also have an unrelated `nocturne` package. Before removing `nocturne`, check which one is installed with `dpkg -s nocturne` (Debian-based) or `rpm -qi nocturne` (Fedora); our package lists `egehansimarikk` as maintainer or packager. Since the program is now installed as `nocturne-deezer`, the two no longer conflict.
 
 **Debian / Ubuntu (`.deb`)**
 
@@ -92,11 +92,15 @@ cd nocturne-linux-x86_64
 # ./install.sh --system # or all users (/usr/local, uses sudo)
 ```
 
-A per-user install places the binary in `~/.local/bin`; make sure that directory is in your `PATH`.
+A per-user install places `nocturne-deezer` in `~/.local/bin`, the menu entry in `~/.local/share/applications` and the icon in `~/.local/share/icons`. It needs no `sudo` and is safe to run again. Make sure `~/.local/bin` is in your `PATH`.
+
+**Atomic / immutable distributions (Kōon OS, Fedora Silverblue, Kinoite, Bazzite, SteamOS)**
+
+Use the `.tar.gz` and `./install.sh` (without `--system`). Nocturne detects these systems (`/run/ostree-booted`, or `ID=koon-os` in `/etc/os-release`) and from then on updates itself from the `.tar.gz`, entirely in `~/.local`, with no `sudo` and no reboot. If you prefer layering the package, the `.rpm` installs only into `/usr/bin` and `/usr/share`, so `sudo rpm-ostree install ./nocturne-deezer-0.2.5-1.x86_64.rpm` works. A layered copy is then updated with `rpm-ostree upgrade`; the in-app updater only tells you so.
 
 > **GStreamer:** For WebKitGTK media support, install the `base`, `good`, `bad`, `ugly` and `libav` plugin sets. The `.deb` and `.rpm` packages only *recommend* plugins (the `.rpm` lists just `base`, `good` and `bad-free`), so check that they are installed.
 
-> **Updating on Linux:** The in-app updater downloads the file that matches your installation: `.deb` if Nocturne is registered with `dpkg`, `.rpm` if it is registered with `rpm`, and `nocturne-linux-x86_64.tar.gz` otherwise (an AppImage looks for an `.AppImage` first). When you click **Install & Restart**, Nocturne installs the file and restarts: a `.deb` with `apt-get` and an `.rpm` with `dnf` (or `rpm`), both through `pkexec`, which asks for your password. A `.tar.gz` update replaces the program file in place and uses `pkexec` only if its folder isn't writable; a copy installed by your package manager is never overwritten from an archive. Other files, such as an AppImage, are opened for you to install yourself. If you keep a `.tar.gz` copy next to an installed package, the updater offers the package.
+> **Updating on Linux:** The in-app updater downloads the file that matches your installation: `.deb` if Nocturne is registered with `dpkg`, `.rpm` if it is registered with `rpm`, and `nocturne-linux-x86_64.tar.gz` otherwise (an AppImage looks for an `.AppImage` first). When you click **Install & Restart**, Nocturne installs the file and restarts: a `.deb` with `apt-get` and an `.rpm` with `dnf` (or `rpm`), both through `pkexec`, which asks for your password. A `.tar.gz` update replaces the program file in place and uses `pkexec` only if its folder isn't writable; a copy installed by your package manager is never overwritten from an archive. Other files, such as an AppImage, are opened for you to install yourself. A copy in `~/.local/bin` is always updated from the `.tar.gz`, even if a package is installed too.
 
 **Uninstall:** `sudo apt remove nocturne-deezer`, `sudo dnf remove nocturne-deezer`, or `./uninstall.sh` from the extracted archive. Your settings and cache in `~/.local/share/Nocturne` are not removed.
 
@@ -225,7 +229,7 @@ Resmi derlemeler yalnızca [GitHub Releases](https://github.com/egehansimarikk/n
 
 > **v0.2.2 veya daha eskisinden geçiş:** `.deb` ve `.rpm` paketlerinin eski adı `nocturne` idi. Bunlardan birini kurduysanız yeni paketi kurmadan önce eskisini bir kez kaldırın (`sudo apt remove nocturne` veya `sudo dnf remove nocturne`); aksi halde iki paket de `/usr/bin/nocturne` dosyasını içerdiği için kurulum başarısız olur. Ayarlarınız ve önbelleğiniz korunur.
 >
-> Debian tabanlı depolardaki ilgisiz `nocturne` paketi de `/usr/bin/nocturne` dosyasını kurar; bu yüzden `nocturne-deezer` ile aynı anda kurulu olamaz. `nocturne` paketini kaldırmadan önce hangisinin kurulu olduğunu `dpkg -s nocturne` (Debian tabanlı) veya `rpm -qi nocturne` (Fedora) ile kontrol edin; bizim paketimizde bakımcı veya paketleyici olarak `egehansimarikk` yazar.
+> Debian tabanlı depolarda ilgisiz bir `nocturne` paketi de vardır. `nocturne` paketini kaldırmadan önce hangisinin kurulu olduğunu `dpkg -s nocturne` (Debian tabanlı) veya `rpm -qi nocturne` (Fedora) ile kontrol edin; bizim paketimizde bakımcı veya paketleyici olarak `egehansimarikk` yazar. Program artık `nocturne-deezer` adıyla kurulduğu için ikisi çakışmaz.
 
 **Debian / Ubuntu (`.deb`)**
 
@@ -250,11 +254,15 @@ cd nocturne-linux-x86_64
 # ./install.sh --system # veya tüm kullanıcılar (/usr/local, sudo kullanır)
 ```
 
-Kullanıcıya özel kurulum, programı `~/.local/bin` dizinine koyar; bu dizinin `PATH` içinde olduğundan emin olun.
+Kullanıcıya özel kurulum `nocturne-deezer` programını `~/.local/bin`, menü girdisini `~/.local/share/applications`, simgeyi `~/.local/share/icons` altına koyar. `sudo` gerektirmez ve tekrar çalıştırılması güvenlidir. `~/.local/bin` dizininin `PATH` içinde olduğundan emin olun.
+
+**Değişmez (atomic) dağıtımlar (Kōon OS, Fedora Silverblue, Kinoite, Bazzite, SteamOS)**
+
+`.tar.gz` arşivini ve `./install.sh` betiğini (`--system` olmadan) kullanın. Nocturne bu sistemleri tanır (`/run/ostree-booted` ya da `/etc/os-release` içinde `ID=koon-os`) ve bundan sonra kendini `.tar.gz` ile, tamamen `~/.local` içinde, `sudo` ve yeniden başlatma gerektirmeden günceller. Paketi katmanlamayı tercih ederseniz `.rpm` yalnızca `/usr/bin` ve `/usr/share` altına kurulduğu için `sudo rpm-ostree install ./nocturne-deezer-0.2.5-1.x86_64.rpm` çalışır. Katmanlanmış kopya `rpm-ostree upgrade` ile güncellenir; uygulama içi güncelleyici yalnızca bunu hatırlatır.
 
 > **GStreamer:** WebKitGTK medya desteği için `base`, `good`, `bad`, `ugly` ve `libav` eklenti setlerini kurun. `.deb` ve `.rpm` paketleri eklentileri yalnızca *önerir* (`.rpm` sadece `base`, `good` ve `bad-free` setlerini listeler); kurulu olduklarını kontrol edin.
 
-> **Linux'ta güncelleme:** Uygulama içi güncelleyici kurulumunuza uyan dosyayı indirir: Nocturne `dpkg`'de kayıtlıysa `.deb`, `rpm`'de kayıtlıysa `.rpm`, aksi halde `nocturne-linux-x86_64.tar.gz` (AppImage önce `.AppImage` arar). **Kur ve Yeniden Başlat** düğmesine tıkladığınızda Nocturne dosyayı kurar ve yeniden başlar: `.deb` dosyası `apt-get`, `.rpm` dosyası `dnf` (veya `rpm`) ile, parolanızı soran `pkexec` üzerinden kurulur. `.tar.gz` güncellemesi program dosyasını yerinde değiştirir ve yalnızca klasörüne yazılamıyorsa `pkexec` kullanır; paket yöneticinizin kurduğu bir kopyanın üzerine arşivden asla yazılmaz. AppImage gibi diğer dosyalar, kendiniz kurmanız için açılır. Kurulu bir paketin yanında `.tar.gz` kopyası kullanıyorsanız güncelleyici paketi önerir.
+> **Linux'ta güncelleme:** Uygulama içi güncelleyici kurulumunuza uyan dosyayı indirir: Nocturne `dpkg`'de kayıtlıysa `.deb`, `rpm`'de kayıtlıysa `.rpm`, aksi halde `nocturne-linux-x86_64.tar.gz` (AppImage önce `.AppImage` arar). **Kur ve Yeniden Başlat** düğmesine tıkladığınızda Nocturne dosyayı kurar ve yeniden başlar: `.deb` dosyası `apt-get`, `.rpm` dosyası `dnf` (veya `rpm`) ile, parolanızı soran `pkexec` üzerinden kurulur. `.tar.gz` güncellemesi program dosyasını yerinde değiştirir ve yalnızca klasörüne yazılamıyorsa `pkexec` kullanır; paket yöneticinizin kurduğu bir kopyanın üzerine arşivden asla yazılmaz. AppImage gibi diğer dosyalar, kendiniz kurmanız için açılır. `~/.local/bin` içindeki bir kopya, yanında paket kurulu olsa da her zaman `.tar.gz` ile güncellenir.
 
 **Kaldırma:** `sudo apt remove nocturne-deezer`, `sudo dnf remove nocturne-deezer` veya açtığınız arşivdeki `./uninstall.sh`. `~/.local/share/Nocturne` içindeki ayarlarınız ve önbelleğiniz silinmez.
 

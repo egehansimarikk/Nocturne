@@ -177,11 +177,39 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get install -y --no-install-recommends "./dist/nocturne-deezer_${VERSION}_amd64.deb"
-          libs="$(ldd /usr/bin/nocturne)"
+          libs="$(ldd /usr/bin/nocturne-deezer)"
           if grep -F 'not found' <<< "$libs"; then
             echo "::error::Eksik paylaşımlı kitaplık var"
             exit 1
           fi
+
+      # Değişmez dağıtımlar (Kōon OS, Silverblue, Bazzite, SteamOS) için kullanıcı
+      # alanı kurulumu: sudo olmadan, iki kez çalıştırılınca da aynı sonuç.
+      - name: Verify .tar.gz user-space install
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          export HOME="$work/home"
+          mkdir -p "$HOME"
+          tar -C "$work" -xzf dist/nocturne-linux-x86_64.tar.gz
+          bundle="$work/nocturne-linux-x86_64"
+          for f in nocturne-deezer install.sh uninstall.sh; do
+            [[ -x "$bundle/$f" ]] || { echo "::error::$f çalıştırılabilir değil"; exit 1; }
+          done
+          "$bundle/install.sh"
+          "$bundle/install.sh"
+          bin="$HOME/.local/bin/nocturne-deezer"
+          desktop="$HOME/.local/share/applications/nocturne-deezer.desktop"
+          icon="$HOME/.local/share/icons/hicolor/256x256/apps/nocturne-deezer.png"
+          [[ "$(stat -c %a "$bin")" == 755 ]] || { echo "::error::$bin izni 755 değil"; exit 1; }
+          [[ -f "$icon" ]] || { echo "::error::simge kurulmadı"; exit 1; }
+          desktop-file-validate "$desktop"
+          grep -qx 'Exec=nocturne-deezer' "$desktop"
+          grep -qx 'Icon=nocturne-deezer' "$desktop"
+          cmp "$bin" "$bundle/nocturne-deezer"
+          "$bundle/uninstall.sh"
+          [[ ! -e "$bin" && ! -e "$desktop" ]] || { echo "::error::uninstall.sh dosyaları bırakmış"; exit 1; }
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v7
@@ -242,9 +270,10 @@ jobs:
             #### Installation (Linux, x86_64, glibc 2.39 or newer)
             - **Debian / Ubuntu:** `sudo apt install ./nocturne-deezer_${{ needs.validate.outputs.version }}_amd64.deb`
             - **Fedora:** `sudo dnf install ./nocturne-deezer-${{ needs.validate.outputs.version }}-1.x86_64.rpm`
-            - **Other distributions:** extract `nocturne-linux-x86_64.tar.gz` and run `./install.sh`. GTK 3, WebKitGTK 4.1 and the GStreamer plugins must already be installed.
+            - **Atomic / immutable distributions (Kōon OS, Fedora Silverblue, Kinoite, Bazzite, SteamOS) and other distributions:** extract `nocturne-linux-x86_64.tar.gz` and run `./install.sh`. It installs into `~/.local` without `sudo`, and later updates install from within the app in the same place, with no reboot. GTK 3, WebKitGTK 4.1 and the GStreamer plugins must already be installed.
+            - **`rpm-ostree`:** the `.rpm` installs only into `/usr/bin` and `/usr/share`, so it can be layered with `sudo rpm-ostree install ./nocturne-deezer-${{ needs.validate.outputs.version }}-1.x86_64.rpm`. A layered copy is updated with `rpm-ostree upgrade`, not from within the app.
+            - **New program name:** the program is now called `nocturne-deezer` (with `nocturne-deezer.desktop` and the `nocturne-deezer` icon). A `~/.local` install made by an earlier version is moved over automatically and `nocturne` keeps working as a link. After an in-app `.deb` or `.rpm` update from v0.2.5, start Nocturne yourself once.
             - **Upgrading from the `.deb` or `.rpm` of v0.2.2 or earlier:** Remove the old package once before installing: `sudo apt remove nocturne` or `sudo dnf remove nocturne`. Your settings and cache are kept.
-            - **Note:** The unrelated `nocturne` package also installs `/usr/bin/nocturne`, so it cannot be installed at the same time as `nocturne-deezer`.
 
             ---
 
@@ -264,9 +293,10 @@ jobs:
             #### Kurulum (Linux, x86_64, glibc 2.39 veya üzeri)
             - **Debian / Ubuntu:** `sudo apt install ./nocturne-deezer_${{ needs.validate.outputs.version }}_amd64.deb`
             - **Fedora:** `sudo dnf install ./nocturne-deezer-${{ needs.validate.outputs.version }}-1.x86_64.rpm`
-            - **Diğer dağıtımlar:** `nocturne-linux-x86_64.tar.gz` arşivini açıp `./install.sh` çalıştırın. GTK 3, WebKitGTK 4.1 ve GStreamer eklentileri kurulu olmalıdır.
+            - **Değişmez (atomic) dağıtımlar (Kōon OS, Fedora Silverblue, Kinoite, Bazzite, SteamOS) ve diğer dağıtımlar:** `nocturne-linux-x86_64.tar.gz` arşivini açıp `./install.sh` çalıştırın. Kurulum `sudo` olmadan `~/.local` altına yapılır; sonraki güncellemeler de uygulama içinden aynı yere, yeniden başlatma gerektirmeden kurulur. GTK 3, WebKitGTK 4.1 ve GStreamer eklentileri kurulu olmalıdır.
+            - **`rpm-ostree`:** `.rpm` yalnızca `/usr/bin` ve `/usr/share` altına kurulur; bu yüzden `sudo rpm-ostree install ./nocturne-deezer-${{ needs.validate.outputs.version }}-1.x86_64.rpm` ile katmanlanabilir. Katmanlanmış kopya uygulama içinden değil, `rpm-ostree upgrade` ile güncellenir.
+            - **Yeni program adı:** Program artık `nocturne-deezer` adını taşır (`nocturne-deezer.desktop` ve `nocturne-deezer` simgesiyle). Önceki bir sürümün `~/.local` kurulumu kendiliğinden taşınır ve `nocturne` komutu bağ olarak çalışmaya devam eder. v0.2.5'ten uygulama içinde `.deb` veya `.rpm` ile güncelledikten sonra Nocturne'ü bir kez kendiniz başlatın.
             - **v0.2.2 veya daha eski `.deb` / `.rpm` paketinden geçiş:** Kurmadan önce eski paketi bir kez kaldırın: `sudo apt remove nocturne` veya `sudo dnf remove nocturne`. Ayarlarınız ve önbelleğiniz korunur.
-            - **Not:** İlgisiz `nocturne` paketi de `/usr/bin/nocturne` dosyasını kurduğu için `nocturne-deezer` ile aynı anda kurulu olamaz.
 
             ---
             ### Changelog / Değişiklik Geçmişi

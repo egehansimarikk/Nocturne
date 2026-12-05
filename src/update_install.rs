@@ -2,18 +2,32 @@
 //!
 //! [`plan_install`] yan etkisizdir: hangi komutların çalışacağına karar verir.
 //! [`execute`] planı arka plan iş parçacığında uygular.
+//!
+//! Değişmez (atomic) dağıtımlarda (Kōon OS, Fedora Silverblue/Kinoite, Bazzite,
+//! SteamOS) güncelleme yalnızca kullanıcı alanında yapılır: `.tar.gz` açılır,
+//! `~/.local/bin/nocturne-deezer` atomik olarak değiştirilir, `.desktop` girdisi
+//! ve simge yenilenir. `sudo` ya da sistem yeniden başlatması gerekmez.
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// İkili, `.desktop` ve simge adı; Wayland app_id'si de budur.
+pub const APP_NAME: &str = "nocturne-deezer";
+/// v0.2.5 ve öncesinin ikili, `.desktop` ve simge adı.
+const LEGACY_NAME: &str = "nocturne";
 /// `.deb` ve `.rpm` paketlerinin ikiliyi kurduğu yer (bkz. `installer/linux/package.sh`).
-const PACKAGED_BINARY: &str = "/usr/bin/nocturne";
-/// `.tar.gz` içindeki ikilinin göreli yolu (bkz. `installer/linux/package.sh`).
-const TARBALL_BINARY: &str = "nocturne-linux-x86_64/nocturne";
+const PACKAGED_BINARY: &str = "/usr/bin/nocturne-deezer";
+/// `.tar.gz` içindeki kök dizin (bkz. `installer/linux/package.sh`).
+const TARBALL_DIR: &str = "nocturne-linux-x86_64";
+/// Arşivden yalnızca bu kalıba uyan üyeler açılır: ikili, eski adlı sabit bağı,
+/// `.desktop` ve simge. Eski ad sabit bağın verisini taşıdığı için açılmalıdır.
+const TARBALL_PATTERN: &str = "nocturne-linux-x86_64/nocturne*";
+/// `installer/linux/nocturne-deezer.desktop`; eski kurulumu taşırken yazılır.
+pub const DESKTOP_ENTRY: &str = include_str!("../installer/linux/nocturne-deezer.desktop");
 /// Root olarak çalışacak araçlar yalnızca bu dizinlerde aranır; kullanıcının
 /// `PATH` değişkenine eklenmiş bir `apt-get` yükseltilmiş yetkiyle çalışmamalı.
 pub(crate) const SYSTEM_BIN_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
@@ -25,6 +39,35 @@ if install -m 755 -- "$1" "$tmp" && mv -f -- "$tmp" "$2"; then exit 0; fi
 rm -f -- "$tmp"
 exit 1"#;
 const ERROR_DETAIL_LIMIT: usize = 240;
+
+/// `/etc/os-release` içindeki `ID` değeri bunlardan biriyse sistem değişmez sayılır
+/// (ostree kullanmayan atomic dağıtımlar).
+const ATOMIC_OS_IDS: [&str; 1] = ["koon-os"];
+
+/// Kök dosya sistemi salt okunur, paketler `rpm-ostree` ile katmanlanır.
+/// `ostree_booted`: `/run/ostree-booted` var mı; `os_release`: `/etc/os-release` içeriği.
+pub fn is_atomic_system(ostree_booted: bool, os_release: &str) -> bool {
+    ostree_booted
+        || os_release.lines().any(|line| {
+            line.trim()
+                .strip_prefix("ID=")
+                .map(|id| id.trim().trim_matches(['"', '\'']))
+                .is_some_and(|id| ATOMIC_OS_IDS.contains(&id))
+        })
+}
+
+/// Çalışan sistemi denetler; dosya okuduğu için arka plan iş parçacığında çağrılır.
+pub fn host_is_atomic() -> bool {
+    is_atomic_system(
+        Path::new("/run/ostree-booted").exists(),
+        &fs::read_to_string("/etc/os-release").unwrap_or_default(),
+    )
+}
+
+/// `~/.local/bin`: kullanıcı alanı kurulumunun ikili dizini.
+pub fn user_bin_dir(home: &Path) -> PathBuf {
+    home.join(".local/bin")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssetFormat {
@@ -61,6 +104,8 @@ pub enum InstallError {
     UnsupportedAsset,
     /// Çalışan ikili paket yöneticisine ait; arşivle üzerine yazılmaz.
     ManagedBinary(PathBuf),
+    /// Değişmez sistemde `.deb` / `.rpm` kurulmaz; `rpm-ostree` gerekir.
+    ImmutableSystem,
     Failed(String),
 }
 
@@ -76,20 +121,29 @@ pub struct SystemTools {
 
 impl SystemTools {
     pub fn detect() -> Self {
-        let find = |name: &str| {
-            SYSTEM_BIN_DIRS
-                .iter()
-                .map(|dir| Path::new(dir).join(name))
-                .find(|path| path.is_file())
-        };
         Self {
-            pkexec: find("pkexec"),
-            apt_get: find("apt-get"),
-            dnf: find("dnf"),
-            rpm: find("rpm"),
-            tar: find("tar"),
+            pkexec: find_system_tool("pkexec"),
+            apt_get: find_system_tool("apt-get"),
+            dnf: find_system_tool("dnf"),
+            rpm: find_system_tool("rpm"),
+            tar: find_system_tool("tar"),
         }
     }
+}
+
+fn find_system_tool(name: &str) -> Option<PathBuf> {
+    SYSTEM_BIN_DIRS
+        .iter()
+        .map(|dir| Path::new(dir).join(name))
+        .find(|path| path.is_file())
+}
+
+/// Kurulumun gerçekleştiği ana makine; testlerde elle verilir.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HostInfo<'a> {
+    pub home: Option<&'a Path>,
+    /// Bkz. [`is_atomic_system`].
+    pub atomic: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +175,24 @@ pub enum Replacement {
     Elevated(CommandSpec),
 }
 
+/// Kullanıcı alanı masaüstü entegrasyonu (`~/.local/share`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserDesktopDirs {
+    pub applications: PathBuf,
+    /// `hicolor/256x256/apps`
+    pub icons: PathBuf,
+}
+
+impl UserDesktopDirs {
+    pub fn for_home(home: &Path) -> Self {
+        let share = home.join(".local/share");
+        Self {
+            applications: share.join("applications"),
+            icons: share.join("icons/hicolor/256x256/apps"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallPlan {
     Package {
@@ -133,6 +205,10 @@ pub enum InstallPlan {
         /// Değiştirilen ve yeniden başlatılan ikili.
         target: PathBuf,
         replacement: Replacement,
+        /// Eski adlı `~/.local/bin/nocturne`; yeni ikiliye sembolik bağ olur.
+        legacy_link: Option<PathBuf>,
+        /// Hedef `~/.local/bin` içindeyse `.desktop` ve simge de yenilenir.
+        desktop: Option<UserDesktopDirs>,
     },
 }
 
@@ -146,12 +222,17 @@ pub fn plan_install(
     work_dir: &Path,
     target_writable: bool,
     tools: &SystemTools,
+    host: HostInfo<'_>,
 ) -> Result<InstallPlan, InstallError> {
     let format = AssetFormat::from_path(asset).ok_or(InstallError::UnsupportedAsset)?;
     // apt-get, "/" içermeyen bir değeri dosya yolu değil paket adı sayar; göreli
     // yollar ayrıca "-" ile başlayıp seçenek gibi okunabilir.
     if !asset.is_absolute() {
         return Err(InstallError::UnsupportedAsset);
+    }
+    // Salt okunur /usr: dnf / apt-get ya çalışmaz ya da sistemi bozar.
+    if host.atomic && matches!(format, AssetFormat::Deb | AssetFormat::Rpm) {
+        return Err(InstallError::ImmutableSystem);
     }
     let pkexec = || tools.pkexec.as_deref().ok_or(InstallError::PkexecMissing);
     let package = |manager: &Path, flags: &[&str]| -> Result<InstallPlan, InstallError> {
@@ -185,7 +266,7 @@ pub fn plan_install(
                 .tar
                 .as_deref()
                 .ok_or(InstallError::ToolMissing("tar"))?;
-            let new_binary = work_dir.join(TARBALL_BINARY);
+            let new_binary = work_dir.join(TARBALL_DIR).join(APP_NAME);
             let extract = CommandSpec::new(
                 tar,
                 [
@@ -194,11 +275,28 @@ pub fn plan_install(
                     "-C".into(),
                     work_dir.into(),
                     "--no-same-owner".into(),
-                    // Yalnızca ikili açılır; arşivdeki diğer girdiler yazılmaz.
-                    TARBALL_BINARY.into(),
+                    // Yalnızca ikili, .desktop ve simge açılır; diğer girdiler yazılmaz.
+                    "--wildcards".into(),
+                    TARBALL_PATTERN.into(),
                 ],
                 false,
             );
+
+            // v0.2.5 ve öncesinin `~/.local/bin/nocturne` kurulumu yeni ada taşınır.
+            let local_bin = host.home.map(user_bin_dir);
+            let (target, legacy_link) = match &local_bin {
+                Some(bin) if current_exe == bin.join(LEGACY_NAME) => {
+                    (bin.join(APP_NAME), Some(current_exe.to_path_buf()))
+                }
+                _ => (current_exe.to_path_buf(), None),
+            };
+            let desktop = match (host.home, &local_bin) {
+                (Some(home), Some(bin)) if target.parent() == Some(bin.as_path()) => {
+                    Some(UserDesktopDirs::for_home(home))
+                }
+                _ => None,
+            };
+
             let replacement = if target_writable {
                 Replacement::Direct
             } else {
@@ -210,7 +308,7 @@ pub fn plan_install(
                         ELEVATED_REPLACE_SCRIPT.into(),
                         "nocturne-update".into(),
                         new_binary.clone().into(),
-                        current_exe.into(),
+                        target.clone().into(),
                     ],
                     true,
                 ))
@@ -218,8 +316,10 @@ pub fn plan_install(
             Ok(InstallPlan::Tarball {
                 extract,
                 new_binary,
-                target: current_exe.to_path_buf(),
+                target,
                 replacement,
+                legacy_link,
+                desktop,
             })
         }
     }
@@ -276,9 +376,8 @@ pub(crate) fn run_command(spec: &CommandSpec, log_path: &Path) -> Result<(), Ins
 
 /// Arşivden çıkan dosyanın gerçekten bir Linux ikilisi olduğunu doğrular.
 fn verify_binary(path: &Path) -> Result<(), InstallError> {
-    use std::io::Read;
-
-    let invalid = || InstallError::Failed(format!("invalid binary in archive: {TARBALL_BINARY}"));
+    let invalid =
+        || InstallError::Failed(format!("invalid binary in archive: {TARBALL_DIR}/{APP_NAME}"));
     let metadata = fs::symlink_metadata(path).map_err(|_| invalid())?;
     if !metadata.is_file() {
         return Err(invalid());
@@ -293,23 +392,27 @@ fn verify_binary(path: &Path) -> Result<(), InstallError> {
     Ok(())
 }
 
-/// Yeni ikiliyi hedefin dizinine kopyalayıp `rename` ile yerine alır. Aynı dosya
+/// Hedefin yanında geçici bir ad; aynı dizinde olduğu için `rename` atomiktir.
+fn staged_path(target: &Path, tag: &str) -> PathBuf {
+    let mut name = target.as_os_str().to_owned();
+    name.push(format!(".{tag}-{}", std::process::id()));
+    PathBuf::from(name)
+}
+
+/// `input` içeriğini hedefin dizinine yazıp `rename` ile yerine alır. Aynı dosya
 /// sisteminde `rename` atomiktir; çalışan ikilinin üzerine yazmak da güvenlidir.
-fn replace_atomically(source: &Path, target: &Path) -> std::io::Result<()> {
-    let mut staged_name = target.as_os_str().to_owned();
-    staged_name.push(format!(".update-{}", std::process::id()));
-    let staged = PathBuf::from(staged_name);
+fn write_atomically(input: &mut impl Read, target: &Path, mode: u32) -> std::io::Result<()> {
+    let staged = staged_path(target, "update");
     let result = (|| {
-        let mut input = fs::File::open(source)?;
         let mut output = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o755)
+            .mode(mode)
             .open(&staged)?;
-        std::io::copy(&mut input, &mut output)?;
+        std::io::copy(input, &mut output)?;
         output.flush()?;
         // `mode` umask'ten etkilenir.
-        output.set_permissions(fs::Permissions::from_mode(0o755))?;
+        output.set_permissions(fs::Permissions::from_mode(mode))?;
         output.sync_all()?;
         drop(output);
         fs::rename(&staged, target)
@@ -318,6 +421,57 @@ fn replace_atomically(source: &Path, target: &Path) -> std::io::Result<()> {
         let _ = fs::remove_file(&staged);
     }
     result
+}
+
+fn replace_atomically(source: &Path, target: &Path) -> std::io::Result<()> {
+    write_atomically(&mut fs::File::open(source)?, target, 0o755)
+}
+
+/// `link` yolunu atomik olarak `points_to` hedefine giden sembolik bağ yapar.
+fn replace_with_symlink(points_to: &Path, link: &Path) -> std::io::Result<()> {
+    let staged = staged_path(link, "link");
+    let _ = fs::remove_file(&staged);
+    std::os::unix::fs::symlink(points_to, &staged)?;
+    fs::rename(&staged, link).inspect_err(|_| {
+        let _ = fs::remove_file(&staged);
+    })
+}
+
+/// `~/.local/share` altındaki `.desktop` girdisini ve simgeyi yazar, eski adlı
+/// girdiyi kaldırır ve menü önbelleğini yeniler. `None` olan dosya atlanır.
+pub fn install_user_desktop_entry(
+    dirs: &UserDesktopDirs,
+    desktop_entry: Option<&[u8]>,
+    icon: Option<&[u8]>,
+) -> std::io::Result<()> {
+    if let Some(mut bytes) = desktop_entry {
+        fs::create_dir_all(&dirs.applications)?;
+        let target = dirs.applications.join(format!("{APP_NAME}.desktop"));
+        write_atomically(&mut bytes, &target, 0o644)?;
+    }
+    if let Some(mut bytes) = icon {
+        fs::create_dir_all(&dirs.icons)?;
+        write_atomically(&mut bytes, &dirs.icons.join(format!("{APP_NAME}.png")), 0o644)?;
+    }
+
+    // install.sh'in kurduğu eski girdi; başka bir "nocturne" uygulamasına dokunulmaz.
+    let legacy_entry = dirs.applications.join(format!("{LEGACY_NAME}.desktop"));
+    let is_ours = fs::read_to_string(&legacy_entry)
+        .is_ok_and(|text| text.lines().any(|line| line.trim() == "Name=Nocturne"));
+    if is_ours {
+        let _ = fs::remove_file(&legacy_entry);
+        let _ = fs::remove_file(dirs.icons.join(format!("{LEGACY_NAME}.png")));
+    }
+
+    if let Some(tool) = find_system_tool("update-desktop-database") {
+        let _ = Command::new(tool)
+            .arg(&dirs.applications)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    Ok(())
 }
 
 /// Planı uygular ve yeniden başlatılacak ikiliyi döndürür. `log_dir` var olmalı.
@@ -336,6 +490,8 @@ fn execute(plan: &InstallPlan, log_dir: &Path) -> Result<PathBuf, InstallError> 
             new_binary,
             target,
             replacement,
+            legacy_link,
+            desktop,
         } => {
             run_command(extract, &log_path)?;
             verify_binary(new_binary)?;
@@ -343,6 +499,24 @@ fn execute(plan: &InstallPlan, log_dir: &Path) -> Result<PathBuf, InstallError> 
                 Replacement::Direct => replace_atomically(new_binary, target)
                     .map_err(|error| InstallError::Failed(error.to_string()))?,
                 Replacement::Elevated(command) => run_command(command, &log_path)?,
+            }
+            // İkili yerindeyse güncelleme tamamdır; aşağıdakiler başarısız olsa da
+            // yeni sürüm çalışır.
+            if let Some(link) = legacy_link
+                && let Err(error) = replace_with_symlink(Path::new(APP_NAME), link)
+            {
+                eprintln!("[Updater] Eski ikili bağlanamadı ({}): {error}", link.display());
+            }
+            if let Some(dirs) = desktop {
+                let extracted = new_binary.parent().unwrap_or(log_dir);
+                let read = |name: String| fs::read(extracted.join(name)).ok();
+                let entry = read(format!("{APP_NAME}.desktop"));
+                let icon = read(format!("{APP_NAME}.png"));
+                if let Err(error) =
+                    install_user_desktop_entry(dirs, entry.as_deref(), icon.as_deref())
+                {
+                    eprintln!("[Updater] Masaüstü girdisi yenilenemedi: {error}");
+                }
             }
             Ok(target.clone())
         }
@@ -402,6 +576,22 @@ fn is_dir_writable(dir: &Path) -> bool {
 /// İndirilen dosyayı kurar. Parola penceresini beklediği için yalnızca arka plan
 /// iş parçacığından çağrılır.
 pub fn install_asset(asset: &Path, current_exe: &Path) -> Result<PathBuf, InstallError> {
+    let home = dirs::home_dir();
+    install_asset_on(
+        asset,
+        current_exe,
+        HostInfo {
+            home: home.as_deref(),
+            atomic: host_is_atomic(),
+        },
+    )
+}
+
+fn install_asset_on(
+    asset: &Path,
+    current_exe: &Path,
+    host: HostInfo<'_>,
+) -> Result<PathBuf, InstallError> {
     let work_dir = WorkDir::create().map_err(|error| InstallError::Failed(error.to_string()))?;
     let target_writable = current_exe.parent().is_some_and(is_dir_writable);
     let plan = plan_install(
@@ -410,8 +600,36 @@ pub fn install_asset(asset: &Path, current_exe: &Path) -> Result<PathBuf, Instal
         &work_dir.0,
         target_writable,
         &SystemTools::detect(),
+        host,
     )?;
     execute(&plan, &work_dir.0)
+}
+
+/// v0.2.5 güncelleyicisi yeni sürümü eski `~/.local/bin/nocturne` yoluna kurar;
+/// o zaman eski `.desktop` girdisi yeni app_id ile eşleşmez. Bu durumda ikiliyi
+/// bir kez `nocturne-deezer` adına taşır, eski adı ona bağlar ve masaüstü
+/// girdisiyle simgeyi gömülü kopyalardan yazar. Taşıma yapıldıysa `true`.
+pub fn migrate_legacy_user_install(
+    current_exe: &Path,
+    home: &Path,
+    icon: &[u8],
+) -> std::io::Result<bool> {
+    let bin = user_bin_dir(home);
+    let legacy = bin.join(LEGACY_NAME);
+    let target = bin.join(APP_NAME);
+    let is_legacy_file = current_exe == legacy
+        && fs::symlink_metadata(&legacy).is_ok_and(|metadata| metadata.is_file());
+    if !is_legacy_file || fs::symlink_metadata(&target).is_ok() {
+        return Ok(false);
+    }
+    replace_atomically(&legacy, &target)?;
+    replace_with_symlink(Path::new(APP_NAME), &legacy)?;
+    install_user_desktop_entry(
+        &UserDesktopDirs::for_home(home),
+        Some(DESKTOP_ENTRY.as_bytes()),
+        Some(icon),
+    )?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -422,7 +640,10 @@ mod tests {
     const RPM: &str = "/home/u/Downloads/Nocturne-v9.9.9-nocturne-deezer-9.9.9-1.x86_64.rpm";
     const TAR: &str = "/home/u/Downloads/Nocturne-v9.9.9-nocturne-linux-x86_64.tar.gz";
     const WORK: &str = "/tmp/work";
-    const LOCAL_EXE: &str = "/home/u/.local/bin/nocturne";
+    const HOME: &str = "/home/u";
+    const LOCAL_EXE: &str = "/home/u/.local/bin/nocturne-deezer";
+    const LEGACY_LOCAL_EXE: &str = "/home/u/.local/bin/nocturne";
+    const PACKAGED: &str = "/usr/bin/nocturne-deezer";
 
     fn all_tools() -> SystemTools {
         SystemTools {
@@ -434,11 +655,19 @@ mod tests {
         }
     }
 
-    fn plan(
+    fn host() -> HostInfo<'static> {
+        HostInfo {
+            home: Some(Path::new(HOME)),
+            atomic: false,
+        }
+    }
+
+    fn plan_on(
         asset: &str,
         exe: &str,
         writable: bool,
         tools: &SystemTools,
+        host: HostInfo<'_>,
     ) -> Result<InstallPlan, InstallError> {
         plan_install(
             Path::new(asset),
@@ -446,6 +675,32 @@ mod tests {
             Path::new(WORK),
             writable,
             tools,
+            host,
+        )
+    }
+
+    fn plan(
+        asset: &str,
+        exe: &str,
+        writable: bool,
+        tools: &SystemTools,
+    ) -> Result<InstallPlan, InstallError> {
+        plan_on(asset, exe, writable, tools, host())
+    }
+
+    fn extract_command() -> CommandSpec {
+        CommandSpec::new(
+            Path::new("/usr/bin/tar"),
+            [
+                "-xzf",
+                TAR,
+                "-C",
+                WORK,
+                "--no-same-owner",
+                "--wildcards",
+                "nocturne-linux-x86_64/nocturne*",
+            ],
+            false,
         )
     }
 
@@ -456,7 +711,7 @@ mod tests {
     fn package_plan(args: &[&str]) -> InstallPlan {
         InstallPlan::Package {
             command: pkexec(args),
-            restart_path: "/usr/bin/nocturne".into(),
+            restart_path: PACKAGED.into(),
         }
     }
 
@@ -487,7 +742,7 @@ mod tests {
     #[test]
     fn rpm_prefers_dnf_and_falls_back_to_rpm_upgrade() {
         assert_eq!(
-            plan(RPM, "/usr/bin/nocturne", false, &all_tools()),
+            plan(RPM, PACKAGED, false, &all_tools()),
             Ok(package_plan(&["/usr/bin/dnf", "install", "-y", RPM]))
         );
         let without_dnf = SystemTools {
@@ -495,7 +750,7 @@ mod tests {
             ..all_tools()
         };
         assert_eq!(
-            plan(RPM, "/usr/bin/nocturne", false, &without_dnf),
+            plan(RPM, PACKAGED, false, &without_dnf),
             Ok(package_plan(&["/usr/bin/rpm", "-Uvh", RPM]))
         );
     }
@@ -554,23 +809,97 @@ mod tests {
         assert_eq!(
             plan(TAR, LOCAL_EXE, true, &tools),
             Ok(InstallPlan::Tarball {
-                extract: CommandSpec::new(
-                    Path::new("/usr/bin/tar"),
-                    [
-                        "-xzf",
-                        TAR,
-                        "-C",
-                        WORK,
-                        "--no-same-owner",
-                        "nocturne-linux-x86_64/nocturne",
-                    ],
-                    false,
-                ),
-                new_binary: "/tmp/work/nocturne-linux-x86_64/nocturne".into(),
+                extract: extract_command(),
+                new_binary: "/tmp/work/nocturne-linux-x86_64/nocturne-deezer".into(),
                 target: LOCAL_EXE.into(),
                 replacement: Replacement::Direct,
+                legacy_link: None,
+                desktop: Some(UserDesktopDirs::for_home(Path::new(HOME))),
             })
         );
+    }
+
+    #[test]
+    fn legacy_local_install_moves_to_the_new_name() {
+        let Ok(InstallPlan::Tarball {
+            target,
+            legacy_link,
+            desktop,
+            ..
+        }) = plan(TAR, LEGACY_LOCAL_EXE, true, &all_tools())
+        else {
+            panic!("arşiv planı bekleniyordu");
+        };
+        assert_eq!(target, Path::new(LOCAL_EXE));
+        assert_eq!(legacy_link.as_deref(), Some(Path::new(LEGACY_LOCAL_EXE)));
+        assert_eq!(desktop, Some(UserDesktopDirs::for_home(Path::new(HOME))));
+    }
+
+    #[test]
+    fn desktop_entry_is_refreshed_only_for_the_user_bin_dir() {
+        for exe in [
+            "/home/u/Apps/nocturne-linux-x86_64/nocturne-deezer",
+            "/opt/nocturne/nocturne",
+            "/usr/local/bin/nocturne-deezer",
+            "/home/u/.local/bin/sub/nocturne",
+        ] {
+            let Ok(InstallPlan::Tarball {
+                target,
+                legacy_link,
+                desktop,
+                ..
+            }) = plan(TAR, exe, true, &all_tools())
+            else {
+                panic!("arşiv planı bekleniyordu: {exe}");
+            };
+            assert_eq!(target, Path::new(exe));
+            assert_eq!((legacy_link, desktop), (None, None), "{exe}");
+        }
+        // Ev dizini bilinmiyorsa yalnızca ikili değişir.
+        let no_home = HostInfo {
+            home: None,
+            atomic: true,
+        };
+        let Ok(InstallPlan::Tarball { desktop, target, .. }) =
+            plan_on(TAR, LEGACY_LOCAL_EXE, true, &all_tools(), no_home)
+        else {
+            panic!("arşiv planı bekleniyordu");
+        };
+        assert_eq!((target.as_path(), desktop), (Path::new(LEGACY_LOCAL_EXE), None));
+    }
+
+    #[test]
+    fn atomic_systems_refuse_packages_but_accept_tarballs() {
+        let atomic = HostInfo {
+            atomic: true,
+            ..host()
+        };
+        for asset in [DEB, RPM] {
+            assert_eq!(
+                plan_on(asset, PACKAGED, false, &all_tools(), atomic),
+                Err(InstallError::ImmutableSystem),
+                "{asset}"
+            );
+        }
+        assert!(matches!(
+            plan_on(TAR, LOCAL_EXE, true, &all_tools(), atomic),
+            Ok(InstallPlan::Tarball { .. })
+        ));
+        // Katmanlanmış paket /usr altında: arşivle de değiştirilmez.
+        assert_eq!(
+            plan_on(TAR, PACKAGED, false, &all_tools(), atomic),
+            Err(InstallError::ManagedBinary(PACKAGED.into()))
+        );
+    }
+
+    #[test]
+    fn detects_atomic_systems() {
+        assert!(is_atomic_system(true, ""));
+        assert!(is_atomic_system(false, "NAME=\"Kōon OS\"\nID=koon-os\n"));
+        assert!(is_atomic_system(false, "ID=\"koon-os\"\n"));
+        assert!(!is_atomic_system(false, "ID=fedora\nVARIANT_ID=workstation\n"));
+        assert!(!is_atomic_system(false, "ID_LIKE=koon-os\nID=other\n"));
+        assert!(!is_atomic_system(false, ""));
     }
 
     #[test]
@@ -592,7 +921,7 @@ mod tests {
                 "-c",
                 ELEVATED_REPLACE_SCRIPT,
                 "nocturne-update",
-                "/tmp/work/nocturne-linux-x86_64/nocturne",
+                "/tmp/work/nocturne-linux-x86_64/nocturne-deezer",
                 exe,
             ]))
         );
@@ -602,8 +931,8 @@ mod tests {
     fn tarball_never_overwrites_a_package_managed_binary() {
         for writable in [false, true] {
             assert_eq!(
-                plan(TAR, "/usr/bin/nocturne", writable, &all_tools()),
-                Err(InstallError::ManagedBinary("/usr/bin/nocturne".into()))
+                plan(TAR, PACKAGED, writable, &all_tools()),
+                Err(InstallError::ManagedBinary(PACKAGED.into()))
             );
         }
     }
@@ -642,18 +971,24 @@ mod tests {
         );
     }
 
-    /// `binary` içeriğiyle sürüm arşivi düzeninde bir `.tar.gz` oluşturur.
+    /// `binary` içeriğiyle sürüm arşivi düzeninde bir `.tar.gz` oluşturur
+    /// (bkz. `installer/linux/package.sh`): eski ad sabit bağdır.
     fn make_tarball(root: &Path, binary: &[u8]) -> PathBuf {
         let source = root.join("source");
-        fs::create_dir_all(source.join("nocturne-linux-x86_64")).unwrap();
-        fs::write(source.join(TARBALL_BINARY), binary).unwrap();
+        let dir = source.join(TARBALL_DIR);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(APP_NAME), binary).unwrap();
+        fs::hard_link(dir.join(APP_NAME), dir.join(LEGACY_NAME)).unwrap();
+        fs::write(dir.join(format!("{APP_NAME}.desktop")), DESKTOP_ENTRY).unwrap();
+        fs::write(dir.join(format!("{APP_NAME}.png")), b"png").unwrap();
+        fs::write(dir.join("install.sh"), b"#!/bin/sh\n").unwrap();
         let archive = root.join("nocturne-linux-x86_64.tar.gz");
         let status = Command::new("tar")
             .arg("-C")
             .arg(&source)
-            .arg("-czf")
+            .args(["--sort=name", "-czf"])
             .arg(&archive)
-            .arg("nocturne-linux-x86_64")
+            .arg(TARBALL_DIR)
             .status()
             .unwrap();
         assert!(status.success());
@@ -669,7 +1004,7 @@ mod tests {
         let target = bin_dir.join("nocturne");
         fs::write(&target, b"old binary").unwrap();
 
-        let result = install_asset(&archive, &target);
+        let result = install_asset_on(&archive, &target, HostInfo::default());
         if let Ok(path) = &result {
             assert_eq!(path, &target);
             let mode = fs::metadata(&target).unwrap().permissions().mode();
@@ -693,6 +1028,70 @@ mod tests {
         assert!(matches!(result, Err(InstallError::Failed(_))), "{result:?}");
         assert_eq!(installed, b"old binary");
         assert_eq!(files, 1);
+    }
+
+    /// Sahte bir ev dizininde v0.2.5 tarzı `~/.local` kurulumu oluşturur.
+    fn legacy_home(root: &Path) -> (PathBuf, PathBuf, UserDesktopDirs) {
+        let home = root.join("home");
+        let bin = user_bin_dir(&home);
+        fs::create_dir_all(&bin).unwrap();
+        let legacy = bin.join(LEGACY_NAME);
+        fs::write(&legacy, b"\x7fELF old").unwrap();
+        let dirs = UserDesktopDirs::for_home(&home);
+        fs::create_dir_all(&dirs.applications).unwrap();
+        fs::create_dir_all(&dirs.icons).unwrap();
+        fs::write(
+            dirs.applications.join("nocturne.desktop"),
+            "[Desktop Entry]\nName=Nocturne\nExec=nocturne\n",
+        )
+        .unwrap();
+        fs::write(dirs.icons.join("nocturne.png"), b"old png").unwrap();
+        (home, legacy, dirs)
+    }
+
+    fn assert_migrated(home: &Path, dirs: &UserDesktopDirs, binary: &[u8], icon: &[u8]) {
+        let bin = user_bin_dir(home);
+        let new = bin.join(APP_NAME);
+        assert_eq!(fs::read(&new).unwrap(), binary);
+        assert_eq!(fs::metadata(&new).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(
+            fs::read_link(bin.join(LEGACY_NAME)).unwrap(),
+            Path::new(APP_NAME)
+        );
+        assert_eq!(fs::read_dir(&bin).unwrap().count(), 2, "geçici dosya kalmamalı");
+        let entry = dirs.applications.join("nocturne-deezer.desktop");
+        assert_eq!(fs::read_to_string(&entry).unwrap(), DESKTOP_ENTRY);
+        assert_eq!(fs::read(dirs.icons.join("nocturne-deezer.png")).unwrap(), icon);
+        assert!(!dirs.applications.join("nocturne.desktop").exists());
+        assert!(!dirs.icons.join("nocturne.png").exists());
+    }
+
+    #[test]
+    fn tarball_update_migrates_a_legacy_user_install() {
+        let root = WorkDir::create().unwrap();
+        let archive = make_tarball(&root.0, b"\x7fELF new");
+        let (home, legacy, dirs) = legacy_home(&root.0);
+        let host = HostInfo {
+            home: Some(&home),
+            atomic: true,
+        };
+
+        let result = install_asset_on(&archive, &legacy, host);
+        assert_eq!(result, Ok(user_bin_dir(&home).join(APP_NAME)));
+        assert_migrated(&home, &dirs, b"\x7fELF new", b"png");
+    }
+
+    #[test]
+    fn startup_migration_runs_once_for_legacy_user_installs() {
+        let root = WorkDir::create().unwrap();
+        let (home, legacy, dirs) = legacy_home(&root.0);
+        let elsewhere = root.0.join("nocturne");
+        assert!(!migrate_legacy_user_install(&elsewhere, &home, b"icon").unwrap());
+
+        assert!(migrate_legacy_user_install(&legacy, &home, b"icon").unwrap());
+        assert_migrated(&home, &dirs, b"\x7fELF old", b"icon");
+        // Eski ad artık bir bağ: ikinci çalıştırma bir şey yapmaz.
+        assert!(!migrate_legacy_user_install(&legacy, &home, b"icon").unwrap());
     }
 
     #[test]
