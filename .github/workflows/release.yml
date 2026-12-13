@@ -1,0 +1,299 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Sürüm Numarası (örn: 0.2.7)'
+        required: true
+        default: '0.2.7'
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate version & scripts
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Extract Version
+        id: ver
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="$INPUT_VERSION"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # Etiket, nocturne.iss, Cargo.toml ve Cargo.lock aynı sürümde olmalı.
+      - name: Verify Inno Setup & Cargo versions
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash installer/check-version.sh "$VERSION"
+
+      - name: Lint packaging scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          shellcheck installer/check-version.sh installer/linux/*.sh
+
+  build-windows:
+    name: Windows installer
+    needs: validate
+    runs-on: windows-latest
+    env:
+      NOCTURNE_LASTFM_API_KEY: ${{ secrets.NOCTURNE_LASTFM_API_KEY }}
+      NOCTURNE_LASTFM_SHARED_SECRET: ${{ secrets.NOCTURNE_LASTFM_SHARED_SECRET }}
+      NOCTURNE_DISCORD_APP_ID: ${{ secrets.DISCORD_CLIENT_ID }}
+      VERSION: ${{ needs.validate.outputs.version }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Release Binary
+        run: cargo build --release --locked
+
+      - name: Compile Inno Setup Installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 7\ISCC.exe",
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) {
+            throw "ISCC.exe bulunamadı!"
+          }
+          Write-Host "Kullanılan ISCC: $iscc"
+          & $iscc "/DAppVersion=$env:VERSION" "installer\nocturne.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC başarısız oldu (çıkış kodu $LASTEXITCODE)" }
+
+      - name: Verify installer version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $path = "dist\Nocturne-Setup-v$env:VERSION-win64.exe"
+          if (-not (Test-Path $path)) { throw "Kurulum dosyası bulunamadı: $path" }
+          $info = (Get-Item $path).VersionInfo
+          $actual = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart)"
+          if ($actual -ne $env:VERSION) {
+            throw "Kurulum dosyasının sürümü '$actual', beklenen '$env:VERSION'"
+          }
+          Write-Host "Kurulum sürümü doğrulandı: $actual"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/Nocturne-Setup-v${{ env.VERSION }}-win64.exe
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux packages
+    needs: validate
+    # İkili, derlendiği sistemin glibc sürümünü (2.39) gerektirir.
+    runs-on: ubuntu-24.04
+    env:
+      NOCTURNE_LASTFM_API_KEY: ${{ secrets.NOCTURNE_LASTFM_API_KEY }}
+      NOCTURNE_LASTFM_SHARED_SECRET: ${{ secrets.NOCTURNE_LASTFM_SHARED_SECRET }}
+      NOCTURNE_DISCORD_APP_ID: ${{ secrets.DISCORD_CLIENT_ID }}
+      VERSION: ${{ needs.validate.outputs.version }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install system dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev \
+            libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            libwayland-dev libfontconfig-dev libfreetype-dev \
+            dpkg-dev rpm desktop-file-utils
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Release Binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+
+      - name: Package .tar.gz, .deb and .rpm
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash installer/linux/package.sh "$VERSION"
+
+      - name: Verify .deb installs with its declared dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends "./dist/nocturne-deezer_${VERSION}_amd64.deb"
+          libs="$(ldd /usr/bin/nocturne-deezer)"
+          if grep -F 'not found' <<< "$libs"; then
+            echo "::error::Eksik paylaşımlı kitaplık var"
+            exit 1
+          fi
+
+      # Değişmez dağıtımlar (Kōon OS, Silverblue, Bazzite, SteamOS) için kullanıcı
+      # alanı kurulumu: sudo olmadan, iki kez çalıştırılınca da aynı sonuç.
+      - name: Verify .tar.gz user-space install
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          export HOME="$work/home"
+          mkdir -p "$HOME"
+          tar -C "$work" -xzf dist/nocturne-linux-x86_64.tar.gz
+          bundle="$work/nocturne-linux-x86_64"
+          for f in nocturne-deezer install.sh uninstall.sh; do
+            [[ -x "$bundle/$f" ]] || { echo "::error::$f çalıştırılabilir değil"; exit 1; }
+          done
+          "$bundle/install.sh"
+          "$bundle/install.sh"
+          bin="$HOME/.local/bin/nocturne-deezer"
+          desktop="$HOME/.local/share/applications/nocturne-deezer.desktop"
+          icon="$HOME/.local/share/icons/hicolor/256x256/apps/nocturne-deezer.png"
+          [[ "$(stat -c %a "$bin")" == 755 ]] || { echo "::error::$bin izni 755 değil"; exit 1; }
+          [[ -f "$icon" ]] || { echo "::error::simge kurulmadı"; exit 1; }
+          desktop-file-validate "$desktop"
+          grep -qx 'Exec=nocturne-deezer' "$desktop"
+          grep -qx 'Icon=nocturne-deezer' "$desktop"
+          cmp "$bin" "$bundle/nocturne-deezer"
+          "$bundle/uninstall.sh"
+          [[ ! -e "$bin" && ! -e "$desktop" ]] || { echo "::error::uninstall.sh dosyaları bırakmış"; exit 1; }
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: |
+            dist/nocturne-linux-x86_64.tar.gz
+            dist/nocturne-deezer_${{ env.VERSION }}_amd64.deb
+            dist/nocturne-deezer-${{ env.VERSION }}-1.x86_64.rpm
+          if-no-files-found: error
+
+  # Release yalnızca iki platform da başarıyla derlenirse yayınlanır.
+  release:
+    name: Publish GitHub Release
+    needs: [validate, build-windows, build-linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub Release & Upload Installer
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.validate.outputs.version }}
+          name: Nocturne v${{ needs.validate.outputs.version }}
+          # Etiket yoksa (elle çalıştırma) derlenen commit üzerinde oluşturulsun.
+          target_commitish: ${{ github.sha }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/Nocturne-Setup-v${{ needs.validate.outputs.version }}-win64.exe
+            dist/nocturne-linux-x86_64.tar.gz
+            dist/nocturne-deezer_${{ needs.validate.outputs.version }}_amd64.deb
+            dist/nocturne-deezer-${{ needs.validate.outputs.version }}-1.x86_64.rpm
+          draft: false
+          prerelease: false
+          body: |
+            ## Nocturne v${{ needs.validate.outputs.version }}
+
+            ### 🇬🇧 English — What's New
+            - **Nocturne is now free software** under the **GNU General Public License v3.0 or later**.
+            - **Encrypted audio cache (Linux):** Tracks you play are saved to disk encrypted and start the next time without downloading, with instant seeking. FLAC and MP3 copies are kept separately. Choose a limit from 512 MB to 10 GB (default 2 GB); the least recently played tracks are removed first. You can turn caching off or clear the cache in **Settings → Audio**.
+            - **Offline mode (Linux):** Turn it on in Settings, or let Nocturne switch over by itself when Deezer can't be reached. Cached tracks are listed under **Cached Tracks** in the sidebar; other tracks are dimmed and skipped.
+            - **Windows:** audio comes from the Deezer web player, so the audio cache and offline mode aren't available there.
+
+            #### Installation (Windows)
+            1. Download **`Nocturne-Setup-v${{ needs.validate.outputs.version }}-win64.exe`** from the **Assets** section below.
+            2. Run the setup wizard to install or update Nocturne (`v${{ needs.validate.outputs.version }}`).
+            3. Launch Nocturne and click **Deezer Session** in the top bar to sign in.
+
+            #### Installation (Linux, x86_64, glibc 2.39 or newer)
+            - **Debian / Ubuntu:** `sudo apt install ./nocturne-deezer_${{ needs.validate.outputs.version }}_amd64.deb`
+            - **Fedora:** `sudo dnf install ./nocturne-deezer-${{ needs.validate.outputs.version }}-1.x86_64.rpm`
+            - **Atomic / immutable distributions (Kōon OS, Fedora Silverblue, Kinoite, Bazzite, SteamOS) and other distributions:** extract `nocturne-linux-x86_64.tar.gz` and run `./install.sh`. It installs into `~/.local` without `sudo`, and later updates install from within the app in the same place, with no reboot. GTK 3, WebKitGTK 4.1 and the GStreamer plugins must already be installed.
+            - **`rpm-ostree`:** the `.rpm` installs only into `/usr/bin` and `/usr/share`, so it can be layered with `sudo rpm-ostree install ./nocturne-deezer-${{ needs.validate.outputs.version }}-1.x86_64.rpm`. A layered copy is updated with `rpm-ostree upgrade`, not from within the app.
+            - **New program name:** the program is now called `nocturne-deezer` (with `nocturne-deezer.desktop` and the `nocturne-deezer` icon). A `~/.local` install made by an earlier version is moved over automatically and `nocturne` keeps working as a link. After an in-app `.deb` or `.rpm` update from v0.2.5, start Nocturne yourself once.
+            - **Upgrading from the `.deb` or `.rpm` of v0.2.2 or earlier:** Remove the old package once before installing: `sudo apt remove nocturne` or `sudo dnf remove nocturne`. Your settings and cache are kept.
+
+            ---
+
+            ### 🇹🇷 Türkçe — Yenilikler
+            - **Nocturne artık özgür yazılım:** **GNU Genel Kamu Lisansı v3.0 veya sonrası** ile dağıtılıyor.
+            - **Şifreli ses önbelleği (Linux):** Çaldığınız parçalar diske şifreli kaydedilir; sonraki çalışta indirilmeden başlar ve anında ileri sarılır. FLAC ve MP3 kopyaları ayrı tutulur. 512 MB ile 10 GB arasında bir sınır seçebilirsiniz (varsayılan 2 GB); en uzun süredir çalınmayan parçalar önce silinir. Önbelleği **Ayarlar → Ses** bölümünden kapatabilir ya da temizleyebilirsiniz.
+            - **Çevrimdışı mod (Linux):** Ayarlardan açabilirsiniz; Deezer'a ulaşılamadığında Nocturne kendiliğinden de geçer. Önbellekteki parçalar kenar çubuğundaki **Önbellekteki Parçalar** altında listelenir; diğerleri soluk gösterilir ve atlanır.
+            - **Windows:** Ses Deezer web oynatıcısından geldiği için ses önbelleği ve çevrimdışı mod Windows'ta kullanılamaz.
+
+            #### Kurulum (Windows)
+            1. Aşağıdaki **Assets** bölümünden **`Nocturne-Setup-v${{ needs.validate.outputs.version }}-win64.exe`** kurulum dosyasını indirin.
+            2. Kurulum sihirbazını çalıştırarak Nocturne **`v${{ needs.validate.outputs.version }}`** sürümünü kurun veya güncelleyin.
+            3. Uygulamayı başlatıp sağ üstteki **Deezer Oturumu** butonundan hesabınıza giriş yapın.
+
+            #### Kurulum (Linux, x86_64, glibc 2.39 veya üzeri)
+            - **Debian / Ubuntu:** `sudo apt install ./nocturne-deezer_${{ needs.validate.outputs.version }}_amd64.deb`
+            - **Fedora:** `sudo dnf install ./nocturne-deezer-${{ needs.validate.outputs.version }}-1.x86_64.rpm`
+            - **Değişmez (atomic) dağıtımlar (Kōon OS, Fedora Silverblue, Kinoite, Bazzite, SteamOS) ve diğer dağıtımlar:** `nocturne-linux-x86_64.tar.gz` arşivini açıp `./install.sh` çalıştırın. Kurulum `sudo` olmadan `~/.local` altına yapılır; sonraki güncellemeler de uygulama içinden aynı yere, yeniden başlatma gerektirmeden kurulur. GTK 3, WebKitGTK 4.1 ve GStreamer eklentileri kurulu olmalıdır.
+            - **`rpm-ostree`:** `.rpm` yalnızca `/usr/bin` ve `/usr/share` altına kurulur; bu yüzden `sudo rpm-ostree install ./nocturne-deezer-${{ needs.validate.outputs.version }}-1.x86_64.rpm` ile katmanlanabilir. Katmanlanmış kopya uygulama içinden değil, `rpm-ostree upgrade` ile güncellenir.
+            - **Yeni program adı:** Program artık `nocturne-deezer` adını taşır (`nocturne-deezer.desktop` ve `nocturne-deezer` simgesiyle). Önceki bir sürümün `~/.local` kurulumu kendiliğinden taşınır ve `nocturne` komutu bağ olarak çalışmaya devam eder. v0.2.5'ten uygulama içinde `.deb` veya `.rpm` ile güncelledikten sonra Nocturne'ü bir kez kendiniz başlatın.
+            - **v0.2.2 veya daha eski `.deb` / `.rpm` paketinden geçiş:** Kurmadan önce eski paketi bir kez kaldırın: `sudo apt remove nocturne` veya `sudo dnf remove nocturne`. Ayarlarınız ve önbelleğiniz korunur.
+
+            ---
+            ### Changelog / Değişiklik Geçmişi
+          generate_release_notes: true
