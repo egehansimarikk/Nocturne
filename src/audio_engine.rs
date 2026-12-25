@@ -1,9 +1,13 @@
+#[path = "wasapi_native.rs"]
+mod native;
+use crate::native_player::{Deck, NativeTrack, Player, Stage, TrackSpec};
 use crate::output_format::OutputFormat;
 use crate::spatial_audio::{SpatialAudioController, SpatialDspEngine, SpatialMode};
 use biquad::{Biquad, Coefficients, DirectForm2Transposed, Q_BUTTERWORTH_F32, ToHertz, Type};
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 use wasapi::{
@@ -65,8 +69,56 @@ impl Default for AudioDiagnostics {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum PlaybackBackend {
+    Native,
+    WebViewFallback,
+}
+impl PlaybackBackend {
+    fn configured() -> Self {
+        // `set X=webview && nocturne` değerin sonuna boşluk ekler.
+        match std::env::var("NOCTURNE_PLAYBACK_BACKEND") {
+            Ok(value)
+                if ["webview", "WebViewFallback"]
+                    .iter()
+                    .any(|name| value.trim().eq_ignore_ascii_case(name)) =>
+            {
+                Self::WebViewFallback
+            }
+            _ => Self::Native,
+        }
+    }
+}
+enum Route {
+    Idle,
+    /// Yeni yüklenen parça; işçi alınca `None` olur ve parça oynatıcıda yaşar.
+    Native(Option<Deck>),
+    WebView,
+}
+
+/// İşçinin bir turda yapacağı iş.
+enum Job {
+    Native(Option<Deck>),
+    WebView,
+}
+
+/// Seçili aygıtın hâlâ aynı uca karşılık geldiği bu aralıkla denetlenir.
+const DEVICE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[derive(Clone)]
 struct EngineShared {
+    route: Arc<(Mutex<Route>, Condvar)>,
+    native_bands: Arc<[AtomicU32; 10]>,
+    /// Yerel çıkışın hızı (0 = henüz açılmadı).
+    native_rate: Arc<AtomicU32>,
+    /// Yerel çıkış açılırken seçimin karşılık geldiği aygıt kimliği.
+    native_target: Arc<Mutex<Option<String>>>,
     mode: Arc<AtomicU8>,
     eq_enabled: Arc<AtomicBool>,
     bands: Arc<Mutex<[f32; 10]>>,
@@ -79,7 +131,10 @@ struct EngineShared {
 }
 
 pub struct AudioEngine {
+    pub(crate) backend: PlaybackBackend,
     shared: EngineShared,
+    stage: Mutex<Stage>,
+    last_device_check: Mutex<Instant>,
 }
 
 impl AudioEngine {
@@ -90,7 +145,17 @@ impl AudioEngine {
         initial_preamp_db: f32,
         initial_device_id: Option<String>,
     ) -> Self {
+        let backend = PlaybackBackend::configured();
+        let route = if backend == PlaybackBackend::Native {
+            Route::Idle
+        } else {
+            Route::WebView
+        };
         let shared = EngineShared {
+            route: Arc::new((Mutex::new(route), Condvar::new())),
+            native_bands: Arc::new(initial_bands.map(|x| AtomicU32::new(x.to_bits()))),
+            native_rate: Arc::new(AtomicU32::new(0)),
+            native_target: Arc::new(Mutex::new(None)),
             mode: Arc::new(AtomicU8::new(initial_mode as u8)),
             eq_enabled: Arc::new(AtomicBool::new(initial_eq_enabled)),
             bands: Arc::new(Mutex::new(initial_bands)),
@@ -103,9 +168,15 @@ impl AudioEngine {
         };
 
         let worker_shared = shared.clone();
-        thread::spawn(move || run_audio_worker(worker_shared));
+        let (player, stage) = Player::new();
+        thread::spawn(move || run_audio_worker(worker_shared, player));
 
-        Self { shared }
+        Self {
+            backend,
+            shared,
+            stage: Mutex::new(stage),
+            last_device_check: Mutex::new(Instant::now()),
+        }
     }
 
     pub fn enumerate_output_devices() -> Vec<AudioOutputDevice> {
@@ -142,16 +213,69 @@ impl AudioEngine {
         .unwrap_or_default()
     }
 
+    /// Parçayı açar ve çalanın yerine geçirir.
+    pub(crate) fn play_native(&self, spec: TrackSpec) -> Arc<NativeTrack> {
+        let deck = Deck::load(spec, Arc::clone(&self.shared.native_rate));
+        let track = Arc::clone(deck.track());
+        self.route(Route::Native(Some(deck)));
+        track
+    }
+
+    pub(crate) fn stop_native(&self) {
+        self.route(Route::Idle);
+    }
+
+    /// Sıradaki parçayı, çalana dokunmadan arka planda açar. Hazırsa geçişi ses iş
+    /// parçacığı yapar.
+    pub(crate) fn stage_native(&self, spec: TrackSpec) -> Option<Arc<NativeTrack>> {
+        let deck = Deck::load(spec, Arc::clone(&self.shared.native_rate));
+        let track = Arc::clone(deck.track());
+        lock(&self.stage).push(deck).then_some(track)
+    }
+
+    /// Köprü döngüsünden düzenli çağrılır: ses iş parçacığının bıraktıklarını siler
+    /// ve seçimin karşılık geldiği aygıt değiştiyse (varsayılan aygıt değişti, seçili
+    /// aygıt takıldı ya da çıkarıldı) çıkışı duyulan konumdan yeniden açtırır.
+    pub(crate) fn service_native(&self) {
+        lock(&self.stage).collect();
+        if !matches!(*lock(&self.shared.route.0), Route::Native(_)) {
+            return;
+        }
+        let mut last_check = lock(&self.last_device_check);
+        if last_check.elapsed() < DEVICE_CHECK_INTERVAL {
+            return;
+        }
+        *last_check = Instant::now();
+        let current = target_device_id(&self.shared);
+        let mut opened = lock(&self.shared.native_target);
+        if !current.is_empty() && opened.as_ref().is_some_and(|id| *id != current) {
+            *opened = None;
+            self.shared.restart_flag.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn use_webview(&self) {
+        self.route(Route::WebView);
+    }
+
+    fn route(&self, next: Route) {
+        let (slot, wake) = &*self.shared.route;
+        let mut route = lock(slot);
+        *route = next;
+        self.shared.restart_flag.store(true, Ordering::Release);
+        wake.notify_one();
+    }
+
     pub fn set_output_device(&self, device_id: Option<String>) {
         if let Ok(mut guard) = self.shared.selected_device_id.lock() {
             *guard = device_id;
         }
-        self.shared.restart_flag.store(true, Ordering::Relaxed);
+        self.shared.restart_flag.store(true, Ordering::Release);
     }
 
     pub fn set_mode(&self, next: OutputShareMode) {
         self.shared.mode.store(next as u8, Ordering::Relaxed);
-        self.shared.restart_flag.store(true, Ordering::Relaxed);
+        self.shared.restart_flag.store(true, Ordering::Release);
     }
 
     pub fn set_spatial(&self, enabled: bool, mode: SpatialMode) {
@@ -179,6 +303,9 @@ impl AudioEngine {
     }
 
     pub fn set_eq(&self, enabled: bool, new_bands: [f32; 10], preamp_db: f32) {
+        for (slot, gain) in self.shared.native_bands.iter().zip(new_bands) {
+            slot.store(gain.to_bits(), Ordering::Relaxed);
+        }
         self.shared.eq_enabled.store(enabled, Ordering::Relaxed);
         if let Ok(mut guard) = self.shared.bands.lock() {
             *guard = new_bands;
@@ -212,11 +339,17 @@ impl AudioEngine {
     pub fn notify_playback_started(&self) {}
 
     pub fn get_diagnostics(&self) -> AudioDiagnostics {
-        self.shared
+        let mut diag = self
+            .shared
             .diagnostics
             .lock()
             .map(|g| g.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if matches!(*lock(&self.shared.route.0), Route::Native(_)) {
+            diag.eq_active = self.shared.eq_enabled.load(Ordering::Relaxed)
+                || self.shared.spatial.active_mode() != SpatialMode::Off;
+        }
+        diag
     }
 
     fn format_badge(rate: usize, format: &str, mode: OutputShareMode) -> String {
@@ -256,6 +389,15 @@ fn find_target_device(selected_id: &Option<String>) -> anyhow::Result<Device> {
         }
     }
     Ok(get_default_device(&Direction::Render)?)
+}
+
+/// Kullanıcı seçiminin şu an karşılık geldiği aygıt (bulunamazsa boş).
+fn target_device_id(shared: &EngineShared) -> String {
+    let selected = lock(&shared.selected_device_id).clone();
+    find_target_device(&selected)
+        .ok()
+        .and_then(|device| device.get_id().ok())
+        .unwrap_or_default()
 }
 
 fn build_filters(sample_rate: f32, gains: &[f32; 10]) -> [DirectForm2Transposed<f32>; 10] {
@@ -331,19 +473,69 @@ fn channel_mask_for(channels: usize) -> Option<u32> {
     }
 }
 
-fn run_audio_worker(shared: EngineShared) {
+fn run_audio_worker(shared: EngineShared, mut player: Player) {
     let _ = wasapi::initialize_mta();
     let mut failures: u32 = 0;
 
     loop {
-        shared.restart_flag.store(false, Ordering::Relaxed);
+        let (slot, wake) = &*shared.route;
+        let job = {
+            let mut current = lock(slot);
+            loop {
+                match &mut *current {
+                    Route::Idle => {
+                        // Durdurulan parçanın çözücüsü ve bağlantısı kapansın.
+                        player.clear();
+                        current = wake
+                            .wait(current)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                    Route::Native(deck) => {
+                        // Bayrağı koyanın yazdığı mod ve aygıt bundan sonra görünür.
+                        shared.restart_flag.swap(false, Ordering::AcqRel);
+                        break Job::Native(deck.take());
+                    }
+                    Route::WebView => {
+                        // Bayrağı koyanın yazdığı mod ve aygıt bundan sonra görünür.
+                        shared.restart_flag.swap(false, Ordering::AcqRel);
+                        break Job::WebView;
+                    }
+                }
+            }
+        };
         let target_mode = if shared.mode.load(Ordering::Relaxed) == OutputShareMode::Exclusive as u8
         {
             OutputShareMode::Exclusive
         } else {
             OutputShareMode::Shared
         };
-
+        if let Job::Native(deck) = job {
+            if let Some(deck) = deck {
+                player.load(deck);
+            }
+            let exclusive = target_mode == OutputShareMode::Exclusive;
+            // Panik işçiyi öldürürse hiçbir parça bir daha çalmaz ve arayüz bekler
+            // kalır; parça başarısız sayılır, köprü WebView2'ye döner.
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                native::run(&shared, &mut player, exclusive)
+            }))
+            .unwrap_or_else(|_| {
+                if let Some(track) = player.track() {
+                    track.mark_failed();
+                }
+                native::Outcome::Finished
+            });
+            if matches!(outcome, native::Outcome::Finished) {
+                let mut current = lock(slot);
+                // Bu arada yeni bir parça yüklendiyse sıradaki tur onu çalar.
+                if matches!(&*current, Route::Native(None)) {
+                    *current = Route::Idle;
+                }
+            }
+            failures = 0;
+            continue;
+        }
+        player.clear();
         let outcome = match target_mode {
             OutputShareMode::Shared => run_shared_monitor(&shared),
             OutputShareMode::Exclusive => run_exclusive_bridge(&shared),
@@ -354,6 +546,9 @@ fn run_audio_worker(shared: EngineShared) {
             continue;
         };
 
+        if shared.restart_flag.load(Ordering::Acquire) {
+            continue;
+        }
         failures = failures.saturating_add(1);
         if let Ok(mut diagnostics) = shared.diagnostics.lock() {
             diagnostics.exclusive_verified = false;
@@ -434,7 +629,8 @@ fn run_shared_monitor(shared: &EngineShared) -> anyhow::Result<()> {
     let active_spatial = shared.spatial.active_mode();
 
     if let Ok(mut diagnostics) = shared.diagnostics.lock() {
-        diagnostics.badge = AudioEngine::format_badge(rate, &format_label, OutputShareMode::Shared);
+        diagnostics.badge =
+            AudioEngine::format_badge(rate, &format_label, OutputShareMode::Shared) + " • WebView2";
         diagnostics.format_label = format_label.clone();
         diagnostics.active_device_name = device_name;
         diagnostics.active_mode = OutputShareMode::Shared;
@@ -512,7 +708,7 @@ fn run_exclusive_bridge(shared: &EngineShared) -> anyhow::Result<()> {
     let mask = channel_mask_for(channels);
     let (_, min_time) = render_client.get_periods()?;
 
-    let fmt24 = WaveFormat::new(24, 32, &SampleType::Int, rate, channels, mask);
+    let fmt24 = WaveFormat::new(32, 24, &SampleType::Int, rate, channels, mask);
     let fmt16 = WaveFormat::new(16, 16, &SampleType::Int, rate, channels, mask);
 
     let (out_format, bits) = if render_client
@@ -582,7 +778,8 @@ fn run_exclusive_bridge(shared: &EngineShared) -> anyhow::Result<()> {
 
     if let Ok(mut diagnostics) = shared.diagnostics.lock() {
         diagnostics.badge =
-            AudioEngine::format_badge(rate, &format_label, OutputShareMode::Exclusive);
+            AudioEngine::format_badge(rate, &format_label, OutputShareMode::Exclusive)
+                + " • WebView2";
         diagnostics.format_label = format_label.clone();
         diagnostics.active_device_name = device_name;
         diagnostics.active_mode = OutputShareMode::Exclusive;

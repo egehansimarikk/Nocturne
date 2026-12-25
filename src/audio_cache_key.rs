@@ -1,25 +1,29 @@
 //! Ses önbelleğinin kurulum başına rastgele anahtarı.
 //!
-//! Önce işletim sistemi anahtarlığında (Secret Service: GNOME Keyring, KWallet)
-//! tutulur. Anahtarlık yoksa yapılandırma dizininde yalnızca kullanıcının
-//! okuyabildiği (`0600`) bir dosyaya yazılır.
+//! Önce işletim sisteminin kasasında tutulur: Linux'ta Secret Service (GNOME
+//! Keyring, KWallet), Windows'ta DPAPI ile kullanıcı hesabına bağlı bir dosya.
+//! Kasa yoksa yapılandırma dizininde yalnızca kullanıcının okuyabildiği (`0600`;
+//! Windows'ta kullanıcı profilinin erişim listesi) bir dosyaya yazılır.
 //!
 //! Önbellekte girdi varken onların anahtarına ulaşılamıyorsa (ör. anahtarlık bu
 //! oturumda açılmadı) yeni anahtar üretilmez: girdiler silinmesin diye önbellek
 //! o oturum boyunca kapalı kalır.
 
+#[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use chacha20poly1305::aead::OsRng;
 use chacha20poly1305::aead::rand_core::RngCore;
 use md5::{Digest, Md5};
+#[cfg(target_os = "linux")]
 use secret_service::EncryptionType;
+#[cfg(target_os = "linux")]
 use secret_service::blocking::SecretService;
 
+#[cfg(target_os = "linux")]
 const LABEL: &str = "Nocturne audio cache key";
 
 #[derive(Clone, PartialEq, Eq)]
@@ -55,8 +59,10 @@ trait Keyring {
     fn store(&self, key: &CacheKey) -> Result<(), String>;
 }
 
+#[cfg(target_os = "linux")]
 struct SecretServiceKeyring;
 
+#[cfg(target_os = "linux")]
 impl SecretServiceKeyring {
     fn attributes() -> HashMap<&'static str, &'static str> {
         HashMap::from([
@@ -66,6 +72,7 @@ impl SecretServiceKeyring {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Keyring for SecretServiceKeyring {
     fn load(&self) -> Result<Option<CacheKey>, String> {
         let service = SecretService::connect(EncryptionType::Dh).map_err(|e| e.to_string())?;
@@ -105,7 +112,57 @@ impl Keyring for SecretServiceKeyring {
     }
 }
 
-/// `~/.config/Nocturne/audio_cache.key`
+/// Anahtarı DPAPI ile şifreleyip kullanıcının yerel veri dizininde tutar.
+#[cfg(target_os = "windows")]
+struct DpapiKeyring;
+
+#[cfg(target_os = "windows")]
+impl DpapiKeyring {
+    fn path() -> Result<PathBuf, String> {
+        dirs::data_local_dir()
+            .map(|dir| dir.join("Nocturne").join("audio_cache.dpapi"))
+            .ok_or_else(|| "yerel veri dizini bulunamadı".to_string())
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Keyring for DpapiKeyring {
+    fn load(&self) -> Result<Option<CacheKey>, String> {
+        let sealed = match fs::read_to_string(Self::path()?) {
+            Ok(sealed) => sealed,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        };
+        // Çözülemeyen kayıt (ör. başka hesaptan kopyalanmış profil) bir daha açılmaz.
+        Ok(crate::integrations::dpapi_unprotect_string(sealed.trim())
+            .and_then(|hex| key_from_hex(&hex)))
+    }
+
+    fn store(&self, key: &CacheKey) -> Result<(), String> {
+        let hex: String = key.bytes().iter().map(|b| format!("{b:02x}")).collect();
+        let sealed = crate::integrations::dpapi_protect_string(&hex)
+            .ok_or_else(|| "DPAPI kullanılamıyor".to_string())?;
+        let path = Self::path()?;
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        fs::write(path, sealed).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn key_from_hex(hex: &str) -> Option<CacheKey> {
+    let mut bytes = [0u8; 32];
+    if hex.len() != 64 || !hex.is_ascii() {
+        return None;
+    }
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(CacheKey::new(bytes))
+}
+
+/// `~/.config/Nocturne/audio_cache.key` (Windows'ta `%APPDATA%`).
 pub fn key_file_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -116,7 +173,11 @@ pub fn key_file_path() -> PathBuf {
 /// `expected`: önbellekteki girdilerin anahtar parmak izi (girdi yoksa `None`).
 /// Anahtarlık yanıt vermeyebileceği için arka plan iş parçacığında çağrılır.
 pub fn resolve(expected: Option<&str>) -> Result<CacheKey, String> {
-    resolve_with(&SecretServiceKeyring, &key_file_path(), expected)
+    #[cfg(target_os = "linux")]
+    let keyring = SecretServiceKeyring;
+    #[cfg(target_os = "windows")]
+    let keyring = DpapiKeyring;
+    resolve_with(&keyring, &key_file_path(), expected)
 }
 
 fn resolve_with(
@@ -167,21 +228,22 @@ fn read_key_file(path: &Path) -> io::Result<Option<CacheKey>> {
 
 fn write_key_file(path: &Path, key: &CacheKey) -> io::Result<()> {
     if let Some(dir) = path.parent() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(dir)?;
     }
     // Bozuk (yanlış boyutlu) eski dosya varsa izinleri korunmadan yeniden yazılır.
     match fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
     file.write_all(key.bytes())?;
     file.sync_all()
 }
@@ -254,6 +316,16 @@ mod tests {
         };
         assert!(resolve_with(&ring, &file, Some("baska")).is_err());
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn hex_keys_round_trip_and_reject_malformed_input() {
+        let key = CacheKey::generate();
+        let hex: String = key.bytes().iter().map(|b| format!("{b:02x}")).collect();
+        assert!(key_from_hex(&hex) == Some(key));
+        for bad in ["", &hex[1..], &"g".repeat(64), &"é".repeat(32)] {
+            assert!(key_from_hex(bad).is_none());
+        }
     }
 
     #[test]

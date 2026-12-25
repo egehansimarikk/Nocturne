@@ -39,6 +39,11 @@ image = { version = "0.25", default-features = false, features = [
 # Ortak DSP Motoru
 
 biquad = "0.4"
+rtrb = "0.3"
+symphonia = { version = "0.5", default-features = false, features = ["flac", "mp3", "pcm"] }
+# Şifreli ses önbelleği
+chacha20poly1305 = "0.10"
+md-5 = "0.10"
 
 # WINDOWS ÖZEL
 
@@ -84,12 +89,9 @@ gtk = "0.19"
 webkit2gtk = { version = "3.0", features = ["v2_22"] }
 java_script_core = { package = "javascriptcore-rs", version = "2.0" }
 soup = { package = "soup3", version = "0.9" }
-symphonia = { version = "0.5", default-features = false, features = ["flac", "mp3", "pcm"] }
 blowfish = "0.9"
 cbc = "0.1"
-md-5 = "0.10"
-# Şifreli ses önbelleği ve anahtarlık
-chacha20poly1305 = "0.10"
+# Ses önbelleği anahtarı için anahtarlık
 secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
 
 # DERLEME PROFİLLERİ

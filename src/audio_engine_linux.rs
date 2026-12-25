@@ -1,4 +1,6 @@
-use std::collections::VecDeque;
+pub use crate::audio_core::StreamInput;
+use crate::audio_core::*;
+
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -8,28 +10,16 @@ use crate::output_recovery::{
     Action, DeviceTarget, Presence, StreamState, Supervisor, card_presence, pcm_card_id,
     resolve_device,
 };
-use biquad::{Biquad, Coefficients, DirectForm1, Q_BUTTERWORTH_F32, ToHertz, Type};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, SampleRate, StreamConfig, SupportedStreamConfig};
 use serde::{Deserialize, Serialize};
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{
-    CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_NULL, CodecParameters, DecoderOptions,
-};
+use symphonia::core::codecs::{CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CodecParameters};
+#[cfg(test)]
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::FormatOptions;
-use symphonia::core::io::{MediaSource, MediaSourceStream};
-use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
 
-use crate::audio_cache::{CachedTrack, PendingEntry};
 use crate::output_format::OutputFormat;
-use crate::progressive_stream::{self, CancelFn};
-use crate::spatial_audio::{SpatialAudioController, SpatialDspEngine, SpatialMode};
-
-const EQ_FREQS: [f32; 10] = [
-    31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
-];
+use crate::progressive_stream::CancelFn;
+use crate::spatial_audio::{SpatialAudioController, SpatialMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OutputShareMode {
@@ -401,24 +391,6 @@ fn format_score(format: SampleFormat, desired_bits: Option<u16>) -> i64 {
     }
 }
 
-/// Bu düzeyin altı hiç değişmez; üstü eğimi koruyarak 1.0'a yaklaşır.
-const LIMITER_THRESHOLD: f32 = 0.9;
-
-/// Belleksiz yumuşak sınırlayıcı (eşikte değer ve eğim süreklidir).
-#[inline]
-fn soft_limit(sample: f32) -> f32 {
-    if !sample.is_finite() {
-        return 0.0;
-    }
-    let magnitude = sample.abs();
-    if magnitude <= LIMITER_THRESHOLD {
-        return sample;
-    }
-    let headroom = 1.0 - LIMITER_THRESHOLD;
-    let over = magnitude - LIMITER_THRESHOLD;
-    (LIMITER_THRESHOLD + headroom * over / (over + headroom)).copysign(sample)
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct PlaybackSnapshot {
     pub track_id: u64,
@@ -426,86 +398,6 @@ pub struct PlaybackSnapshot {
     pub position_secs: f64,
     pub duration_secs: f64,
     pub volume: f32,
-}
-
-struct DspState {
-    eq_enabled: bool,
-    preamp_db: f32,
-    gains_db: [f32; 10],
-    filters_l: Vec<DirectForm1<f32>>,
-    filters_r: Vec<DirectForm1<f32>>,
-    spatial_engine: SpatialDspEngine,
-    spatial_ctrl: SpatialAudioController,
-    sample_rate: f32,
-}
-
-impl DspState {
-    fn new(sample_rate: u32, spatial_ctrl: SpatialAudioController) -> Self {
-        let sr = sample_rate.max(8000) as f32;
-        let mut state = Self {
-            eq_enabled: false,
-            preamp_db: 0.0,
-            gains_db: [0.0; 10],
-            filters_l: Vec::with_capacity(10),
-            filters_r: Vec::with_capacity(10),
-            spatial_engine: SpatialDspEngine::new(sample_rate),
-            spatial_ctrl,
-            sample_rate: sr,
-        };
-        state.rebuild_filters();
-        state
-    }
-
-    fn rebuild_filters(&mut self) {
-        self.filters_l.clear();
-        self.filters_r.clear();
-        let nyquist = self.sample_rate * 0.49;
-
-        for (i, &freq) in EQ_FREQS.iter().enumerate() {
-            let safe_freq = freq.min(nyquist).max(20.0);
-            let gain = self.gains_db[i];
-            let filter_type = if i == 0 {
-                Type::LowShelf(gain)
-            } else if i == 9 {
-                Type::HighShelf(gain)
-            } else {
-                Type::PeakingEQ(gain)
-            };
-
-            if let Ok(coeffs) = Coefficients::<f32>::from_params(
-                filter_type,
-                self.sample_rate.hz(),
-                safe_freq.hz(),
-                Q_BUTTERWORTH_F32,
-            ) {
-                self.filters_l.push(DirectForm1::<f32>::new(coeffs));
-                self.filters_r.push(DirectForm1::<f32>::new(coeffs));
-            }
-        }
-    }
-
-    #[inline]
-    fn process_frame(&mut self, mut l: f32, mut r: f32) -> (f32, f32) {
-        if self.eq_enabled {
-            let preamp_lin = 10.0_f32.powf(self.preamp_db / 20.0);
-            l *= preamp_lin;
-            r *= preamp_lin;
-
-            for i in 0..self.filters_l.len() {
-                l = self.filters_l[i].run(l);
-                r = self.filters_r[i].run(r);
-            }
-        }
-
-        let mode = self.spatial_ctrl.active_mode();
-        let (sl, sr) = self.spatial_engine.process_frame(l, r, mode);
-        // EQ ya da uzamsal işlem sinyali değiştirmiyorsa tam ölçekli kaynak aynen geçer.
-        if self.eq_enabled || sl != l || sr != r {
-            (soft_limit(sl), soft_limit(sr))
-        } else {
-            (sl.clamp(-1.0, 1.0), sr.clamp(-1.0, 1.0))
-        }
-    }
 }
 
 /// Çalan parçanın, akışın kendisinden algılanan biçimi (rozet ve tanılama günlüğü için).
@@ -569,8 +461,27 @@ fn source_diagnostic_line(
     )
 }
 
+/// Çözücü yazıcıyı, ilgili parça ise okuyucuyu tutar. Seek veya hız
+/// değişiminde okuyucuyu bırakmak eski yazıcıyı anında ayırır.
+#[derive(Default)]
+struct Samples(Option<PcmReader>);
+impl Samples {
+    fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, |rx| rx.slots() * 2)
+    }
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn clear(&mut self) {
+        self.0 = None;
+    }
+    fn pop(&mut self) -> Option<Frame> {
+        self.0.as_mut()?.pop().ok()
+    }
+}
+
 struct RingBufferState {
-    samples: VecDeque<f32>,
+    samples: Samples,
     /// Tampondaki örneklerin, `played_frames` ve `total_frames` değerlerinin hızı.
     /// Yalnızca bu kilit altında değişir; çıkış hızının tek doğruluk kaynağıdır.
     buffer_sample_rate: u32,
@@ -602,7 +513,7 @@ struct RingBufferState {
 struct StagedTrack {
     generation: u64,
     track_id: u64,
-    samples: VecDeque<f32>,
+    samples: Samples,
     total_frames: u64,
     decoding_finished: bool,
     source: Option<SourceInfo>,
@@ -630,7 +541,7 @@ pub struct PlaybackPoll {
 impl RingBufferState {
     fn new(output_sr: u32) -> Self {
         Self {
-            samples: VecDeque::with_capacity(output_sr as usize * 2 * 10),
+            samples: Samples::default(),
             buffer_sample_rate: output_sr,
             active_track_id: 0,
             total_frames: 0,
@@ -685,7 +596,7 @@ impl RingBufferState {
         self.next = Some(StagedTrack {
             generation,
             track_id,
-            samples: VecDeque::new(),
+            samples: Samples::default(),
             total_frames: (fallback_duration_sec.max(0.0) * rate) as u64,
             decoding_finished: false,
             source: None,
@@ -729,10 +640,7 @@ impl RingBufferState {
     }
 
     fn pop_current(&mut self) -> Option<(f32, f32)> {
-        if self.samples.len() < 2 {
-            return None;
-        }
-        let frame = (self.samples.pop_front()?, self.samples.pop_front()?);
+        let frame = self.samples.pop()?;
         self.played_frames += 1;
         Some(frame)
     }
@@ -855,15 +763,13 @@ struct ActiveOutput {
 
 #[derive(Default)]
 struct OutputSlot {
-    stream: Option<cpal::Stream>,
+    stream: Option<OpenedStream>,
     /// `stream` alanındaki akışın dönemi.
     epoch: u64,
     active: Option<ActiveOutput>,
     epoch_counter: u64,
     /// Açık akış kurulurken kullanılan hız ve bit derinliği tercihi.
     format_request: Option<(LinuxSampleRate, LinuxBitDepth)>,
-    /// `stream` kapatılmak istendiğinde işaretlenir (bkz. `CLOSING_ERROR_LIMIT`).
-    closing: Arc<AtomicBool>,
 }
 
 struct OpenedStream {
@@ -921,14 +827,78 @@ fn stream_error_is_fatal(err: &cpal::StreamError, consecutive: u32) -> bool {
         || consecutive >= MAX_CONSECUTIVE_STREAM_ERRORS
 }
 
-struct RetiredStream(cpal::Stream);
+impl AudioSink for OpenedStream {
+    type Config<'a> = (
+        &'a AudioEngine,
+        &'a mut OutputSlot,
+        &'a cpal::Device,
+        &'a ActiveOutput,
+    );
+    type Error = String;
+    fn open((engine, slot, device, target): Self::Config<'_>) -> Result<Self, String> {
+        slot.epoch_counter += 1;
+        let epoch = slot.epoch_counter;
+        let config = &target.config;
+        let channels = config.channels as usize;
+        let closing = Arc::new(AtomicBool::new(false));
+        let stream = match target.sample_format {
+            SampleFormat::I8 => {
+                engine.build_typed_stream::<i8>(device, config, channels, epoch, &closing)?
+            }
+            SampleFormat::I16 => {
+                engine.build_typed_stream::<i16>(device, config, channels, epoch, &closing)?
+            }
+            SampleFormat::I32 => {
+                engine.build_typed_stream::<i32>(device, config, channels, epoch, &closing)?
+            }
+            SampleFormat::I64 => {
+                engine.build_typed_stream::<i64>(device, config, channels, epoch, &closing)?
+            }
+            SampleFormat::U8 => {
+                engine.build_typed_stream::<u8>(device, config, channels, epoch, &closing)?
+            }
+            SampleFormat::U16 => {
+                engine.build_typed_stream::<u16>(device, config, channels, epoch, &closing)?
+            }
+            SampleFormat::U32 => {
+                engine.build_typed_stream::<u32>(device, config, channels, epoch, &closing)?
+            }
+            SampleFormat::U64 => {
+                engine.build_typed_stream::<u64>(device, config, channels, epoch, &closing)?
+            }
+            SampleFormat::F32 => {
+                engine.build_typed_stream::<f32>(device, config, channels, epoch, &closing)?
+            }
+            SampleFormat::F64 => {
+                engine.build_typed_stream::<f64>(device, config, channels, epoch, &closing)?
+            }
+            other => return Err(format!("Desteklenmeyen örnek biçimi: {other}")),
+        };
+
+        Ok(Self {
+            stream,
+            epoch,
+            closing,
+        })
+    }
+    fn pause(&self) -> Result<(), String> {
+        self.stream.pause().map_err(|e| e.to_string())
+    }
+    fn resume(&self) -> Result<(), String> {
+        self.stream
+            .play()
+            .map_err(|e| format!("Ses akışı başlatılamadı: {e}"))
+    }
+}
+
+struct RetiredStream(OpenedStream);
 
 // SAFETY: akış yalnızca bırakılmak üzere taşınır; başka hiçbir yerden erişilmez.
 unsafe impl Send for RetiredStream {}
 
 impl RetiredStream {
     fn close(self) {
-        let _ = self.0.pause();
+        let _ = self.0.stop();
         // İş parçacığı `CLOSING_ERROR_LIMIT` ile sonlandırıldıysa cpal'in `Drop`'u
         // panikler; akışın alanları (PCM dahil) yine de bırakılır.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.0)));
@@ -1212,7 +1182,7 @@ impl AudioEngine {
         Self::close_stream(&mut slot);
         let previous_request = slot.format_request;
 
-        let open_err = match self.open_stream(&mut slot, &device, &target) {
+        let open_err = match OpenedStream::open_started((self, &mut slot, &device, &target)) {
             Ok(opened) => {
                 slot.format_request = Some((pref_sr, pref_bits));
                 self.commit_output(&mut slot, opened, target, mode);
@@ -1226,7 +1196,7 @@ impl AudioEngine {
             && let Some(prev_device) =
                 Self::find_output_device(&host, Some(&prev.device_name), false)
         {
-            match self.open_stream(&mut slot, &prev_device, &prev) {
+            match OpenedStream::open_started((self, &mut slot, &prev_device, &prev)) {
                 Ok(opened) => {
                     let restored_sr = prev.config.sample_rate.0;
                     slot.format_request = previous_request;
@@ -1277,7 +1247,7 @@ impl AudioEngine {
         let Some(stream) = slot.stream.take() else {
             return;
         };
-        slot.closing.store(true, Ordering::SeqCst);
+        stream.closing.store(true, Ordering::SeqCst);
         let retired = RetiredStream(stream);
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         thread::spawn(move || {
@@ -1390,60 +1360,6 @@ impl AudioEngine {
 
     /// Akışı kurar ve başlatır. Dönemi henüz etkin olmadığından geri çağırması
     /// `commit_output` çağrılana kadar yalnızca sessizlik üretir.
-    fn open_stream(
-        &self,
-        slot: &mut OutputSlot,
-        device: &cpal::Device,
-        target: &ActiveOutput,
-    ) -> Result<OpenedStream, String> {
-        slot.epoch_counter += 1;
-        let epoch = slot.epoch_counter;
-        let config = &target.config;
-        let channels = config.channels as usize;
-        let closing = Arc::new(AtomicBool::new(false));
-        let stream = match target.sample_format {
-            SampleFormat::I8 => {
-                self.build_typed_stream::<i8>(device, config, channels, epoch, &closing)?
-            }
-            SampleFormat::I16 => {
-                self.build_typed_stream::<i16>(device, config, channels, epoch, &closing)?
-            }
-            SampleFormat::I32 => {
-                self.build_typed_stream::<i32>(device, config, channels, epoch, &closing)?
-            }
-            SampleFormat::I64 => {
-                self.build_typed_stream::<i64>(device, config, channels, epoch, &closing)?
-            }
-            SampleFormat::U8 => {
-                self.build_typed_stream::<u8>(device, config, channels, epoch, &closing)?
-            }
-            SampleFormat::U16 => {
-                self.build_typed_stream::<u16>(device, config, channels, epoch, &closing)?
-            }
-            SampleFormat::U32 => {
-                self.build_typed_stream::<u32>(device, config, channels, epoch, &closing)?
-            }
-            SampleFormat::U64 => {
-                self.build_typed_stream::<u64>(device, config, channels, epoch, &closing)?
-            }
-            SampleFormat::F32 => {
-                self.build_typed_stream::<f32>(device, config, channels, epoch, &closing)?
-            }
-            SampleFormat::F64 => {
-                self.build_typed_stream::<f64>(device, config, channels, epoch, &closing)?
-            }
-            other => return Err(format!("Desteklenmeyen örnek biçimi: {other}")),
-        };
-        stream
-            .play()
-            .map_err(|e| format!("Ses akışı başlatılamadı: {e}"))?;
-        Ok(OpenedStream {
-            stream,
-            epoch,
-            closing,
-        })
-    }
-
     /// Doğrulanmış akışı etkinleştirir; hız, DSP ve tanılama ancak burada güncellenir.
     fn commit_output(
         &self,
@@ -1475,9 +1391,8 @@ impl AudioEngine {
         );
         self.active_stream_epoch
             .store(opened.epoch, Ordering::Release);
-        slot.closing = opened.closing;
-        slot.stream = Some(opened.stream);
         slot.epoch = opened.epoch;
+        slot.stream = Some(opened);
         slot.active = Some(target);
     }
 
@@ -2013,63 +1928,17 @@ fn spawn_decoder(handles: DecoderHandles, generation: u64, stream: StreamSource)
                         || ring.lock().map(|rb| !rb.owns(generation)).unwrap_or(true)
                 })
             };
-            let reader: Box<dyn MediaSource> = match input {
-                // Akış indirilirken çözülür: ilk şeritler gelir gelmez Symphonia okumaya başlar.
-                StreamInput::Network { url, cache } => {
-                    let Some(reader) = progressive_stream::open(
-                        progressive_stream::shared_client()?,
-                        url,
-                        &derive_deezer_blowfish_key(stream_track_id),
-                        duration_sec,
-                        Arc::clone(&cancelled),
-                        cache,
-                    )?
-                    else {
-                        return Ok(());
-                    };
-                    Box::new(reader)
-                }
-                StreamInput::Cached(track) => Box::new(
-                    track
-                        .open()
-                        .map_err(|e| format!("Önbellekteki parça okunamadı: {e}"))?,
-                ),
+            let Some(reader) = input.open(
+                Some(&derive_deezer_blowfish_key(stream_track_id)),
+                duration_sec,
+                Arc::clone(&cancelled),
+            )?
+            else {
+                return Ok(());
             };
-            let mss = MediaSourceStream::new(reader, Default::default());
-
-            let mut hint = Hint::new();
-            let ext = if format_hint.to_ascii_uppercase().contains("FLAC") {
-                "flac"
-            } else {
-                "mp3"
-            };
-            hint.with_extension(ext);
-
-            let probed = symphonia::default::get_probe()
-                .format(
-                    &hint,
-                    mss,
-                    // MP3 kodlayıcı boşluklarını kırp: yoksa parçalar arasında
-                    // duyulur sessizlik kalır.
-                    &FormatOptions {
-                        enable_gapless: true,
-                        ..Default::default()
-                    },
-                    &MetadataOptions::default(),
-                )
-                .map_err(|e| format!("Ses biçimi tanınamadı: {e}"))?;
-
-            let mut format = probed.format;
-            let track = format
-                .tracks()
-                .iter()
-                .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-                .cloned()
-                .ok_or_else(|| "Akışta çalınabilir ses izi yok".to_string())?;
-
-            let symphonia_track_id = track.id;
-            let total_src_frames = track.codec_params.n_frames.unwrap_or(0);
-            let source = SourceInfo::detect(&track.codec_params);
+            let stream = probe(reader, &format_hint)?;
+            let total_src_frames = stream.track.codec_params.n_frames.unwrap_or(0);
+            let source = SourceInfo::detect(&stream.track.codec_params);
             eprintln!(
                 "{}",
                 source_diagnostic_line(track_id, &source, used_fallback, &format_hint)
@@ -2095,168 +1964,21 @@ fn spawn_decoder(handles: DecoderHandles, generation: u64, stream: StreamSource)
                 publish_source_badge(&diagnostics, &diagnostics_revision, &source, format);
             }
 
-            let mut decoder = symphonia::default::get_codecs()
-                .make(&track.codec_params, &DecoderOptions::default())
-                .map_err(|e| format!("Ses çözücü oluşturulamadı: {e}"))?;
-
             // Çalma, ilk yarım saniyelik ses tampona girince başlar (`release_preroll`).
             if !ring.lock().is_ok_and(|rb| rb.owns(generation)) {
                 return Ok(());
             }
 
-            let mut resampler = SincResampler::new(src_sr, initial_out_sr);
-            let mut resampled: Vec<(f32, f32)> = Vec::new();
-            // Parça sonunda çözücü çıkmaz; çıkış hızı değişirse ya da seek gelirse
-            // tampondaki son saniyeleri yeniden üretebilmek için bekler.
-            let mut at_eof = false;
-            // Seek, hedeften önceki bir paket başına iner; aradaki kaynak kareleri atılır.
-            let mut skip_src_frames: u64 = 0;
-            // Kırpılmış ya da bozuk akışı olağan parça sonundan ayırmak için.
-            let mut decoded_any = false;
-            let mut decoded_end_ts: u64 = 0;
-            let mut decode_error_streak: u32 = 0;
-
-            loop {
-                if stop_signal.load(Ordering::SeqCst) {
-                    break;
-                }
-
-                // Bekleyen seek yalnızca çalan parçanın çözücüsüne aittir ve
-                // sahiplikle aynı kilit altında alınır.
-                let (ring_sr, buffered_len, seek_requested) = match ring.lock() {
-                    Ok(rb) => {
-                        let Some(buffered_len) = rb.buffered_len(generation) else {
-                            break;
-                        };
-                        let seek = rb.track_generation == generation
-                            && has_seek.swap(false, Ordering::SeqCst);
-                        (rb.buffer_sample_rate, buffered_len, seek)
-                    }
-                    Err(_) => break,
-                };
-                if resampler.dst_sr() != ring_sr {
-                    resampler = SincResampler::new(src_sr, ring_sr);
-                }
-
-                if seek_requested {
-                    let target_ms = seek_target_ms.load(Ordering::SeqCst);
-                    let target_ts = (target_ms * src_sr as u64) / 1000;
-                    match format.seek(
-                        symphonia::core::formats::SeekMode::Accurate,
-                        symphonia::core::formats::SeekTo::TimeStamp {
-                            ts: target_ts,
-                            track_id: symphonia_track_id,
-                        },
-                    ) {
-                        Ok(seeked) => {
-                            decoder.reset();
-                            resampler.reset();
-                            at_eof = false;
-                            skip_src_frames = seeked.required_ts.saturating_sub(seeked.actual_ts);
-                            decoded_any = true;
-                            decoded_end_ts = seeked.required_ts;
-                            if let Ok(mut rb) = ring.lock()
-                                && rb.track_generation == generation
-                            {
-                                rb.samples.clear();
-                                rb.decoding_finished = false;
-                                rb.played_frames =
-                                    (target_ms * rb.buffer_sample_rate as u64) / 1000;
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("[AudioEngine Linux] Seek başarısız: {e}");
-                            if at_eof {
-                                mark_decoding_finished(&ring, generation, &has_seek);
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                if at_eof || buffered_len > (ring_sr as usize * 2 * 4) {
-                    thread::sleep(Duration::from_millis(20));
-                    continue;
-                }
-
-                let packet = match format.next_packet() {
-                    Ok(p) => p,
-                    Err(_) if cancelled() => break,
-                    Err(e) if !is_end_of_stream(&e) => {
-                        return Err(format!("Ses akışı okunamadı: {e}"));
-                    }
-                    Err(_) => {
-                        if !decoded_any {
-                            return Err("Akıştan hiç ses çözülemedi".to_string());
-                        }
-                        // FLAC üst bilgisindeki kare sayısı kesindir; MP3'te tahmin olabilir.
-                        if source.codec == "FLAC"
-                            && is_truncated(decoded_end_ts, total_src_frames, src_sr)
-                        {
-                            return Err("Ses akışı eksik: parça erken bitti".to_string());
-                        }
-                        // Parça sonu: filtrenin ertelediği son kareleri de çal.
-                        resampled.clear();
-                        resampler.flush(&mut resampled);
-                        if push_frames(&ring, generation, resampler.dst_sr(), &resampled)
-                            == PushOutcome::TrackChanged
-                        {
-                            break;
-                        }
-                        mark_decoding_finished(&ring, generation, &has_seek);
-                        release_preroll(&ring, generation, &is_playing);
-                        at_eof = true;
-                        continue;
-                    }
-                };
-
-                if packet.track_id() != symphonia_track_id {
-                    continue;
-                }
-
-                decoded_end_ts = decoded_end_ts.max(packet.ts() + packet.dur());
-
-                let decoded = match decoder.decode(&packet) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        decode_error_streak += 1;
-                        if decode_error_is_fatal(&e, decode_error_streak) {
-                            return Err(format!("Ses çözülemedi: {e}"));
-                        }
-                        continue;
-                    }
-                };
-                decode_error_streak = 0;
-                decoded_any = true;
-
-                let spec = *decoded.spec();
-                let ch_count = spec.channels.count();
-                let mut sample_buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-                sample_buf.copy_interleaved_ref(decoded);
-                let interleaved = sample_buf.samples();
-
-                let mut stereo_frames = Vec::with_capacity(interleaved.len() / ch_count.max(1));
-                for chunk in interleaved.chunks(ch_count.max(1)) {
-                    let l = chunk.first().copied().unwrap_or(0.0);
-                    let r = if ch_count > 1 { chunk[1] } else { l };
-                    stereo_frames.push((l, r));
-                }
-
-                let skip = (skip_src_frames as usize).min(stereo_frames.len());
-                skip_src_frames -= skip as u64;
-
-                resampled.clear();
-                resampler.process(&stereo_frames[skip..], &mut resampled);
-
-                // Eski hızda üretilmiş kareler reddedilir; bekleyen seek yeni hızla devam eder.
-                if push_frames(&ring, generation, resampler.dst_sr(), &resampled)
-                    == PushOutcome::TrackChanged
-                {
-                    break;
-                }
-                release_preroll(&ring, generation, &is_playing);
-            }
-            Ok(())
+            let mut target = RingTarget {
+                ring,
+                generation,
+                is_playing,
+                stop_signal,
+                has_seek,
+                seek_target_ms,
+                writer: None,
+            };
+            decode_loop(stream, src_sr, initial_out_sr, &mut target, &cancelled)
         };
 
         if let Err(message) = run() {
@@ -2280,6 +2002,64 @@ fn spawn_decoder(handles: DecoderHandles, generation: u64, stream: StreamSource)
     });
 }
 
+/// Ortak çözücü döngüsünün yazdığı, cpal geri çağırmasıyla paylaşılan halka.
+struct RingTarget {
+    ring: Arc<Mutex<RingBufferState>>,
+    generation: u64,
+    is_playing: Arc<AtomicBool>,
+    stop_signal: Arc<AtomicBool>,
+    has_seek: Arc<AtomicBool>,
+    seek_target_ms: Arc<AtomicU64>,
+    writer: Option<PcmWriter>,
+}
+
+impl DecodeTarget for RingTarget {
+    fn poll(&mut self) -> Option<TargetStatus> {
+        if self.stop_signal.load(Ordering::SeqCst) {
+            return None;
+        }
+        // Bekleyen seek yalnızca çalan parçanın çözücüsüne aittir ve
+        // sahiplikle aynı kilit altında alınır.
+        let rb = self.ring.lock().ok()?;
+        let buffered = rb.buffered_len(self.generation)?;
+        let seek =
+            rb.track_generation == self.generation && self.has_seek.swap(false, Ordering::SeqCst);
+        Some(TargetStatus {
+            rate: rb.buffer_sample_rate,
+            buffered_frames: buffered / 2,
+            seek_ms: seek.then(|| self.seek_target_ms.load(Ordering::SeqCst)),
+        })
+    }
+
+    fn seeked(&mut self, target_ms: u64) {
+        if let Ok(mut rb) = self.ring.lock()
+            && rb.track_generation == self.generation
+        {
+            rb.samples.clear();
+            rb.decoding_finished = false;
+            rb.played_frames = (target_ms * rb.buffer_sample_rate as u64) / 1000;
+        }
+    }
+
+    fn seek_failed(&mut self, at_eof: bool) {
+        if at_eof {
+            self.finished();
+        }
+    }
+
+    fn push(&mut self, rate: u32, frames: &[Frame]) -> PushOutcome {
+        push_frames(&mut self.writer, &self.ring, self.generation, rate, frames)
+    }
+
+    fn finished(&mut self) {
+        mark_decoding_finished(&self.ring, self.generation, &self.has_seek);
+    }
+
+    fn pushed(&mut self) {
+        release_preroll(&self.ring, self.generation, &self.is_playing);
+    }
+}
+
 /// Bir parçanın şifreli akışı ve onu çözmek için gerekenler.
 #[derive(Debug, Clone)]
 pub struct StreamSource {
@@ -2291,18 +2071,6 @@ pub struct StreamSource {
     pub format_hint: String,
     pub used_fallback: Option<bool>,
     pub duration_sec: f64,
-}
-
-/// Sesin geldiği yer.
-#[derive(Debug, Clone)]
-pub enum StreamInput {
-    /// Deezer CDN'i; `cache` verilirse tamamlanan parça diske kaydedilir.
-    Network {
-        url: String,
-        cache: Option<PendingEntry>,
-    },
-    /// Diskteki şifreli kopya; ağa gidilmez.
-    Cached(CachedTrack),
 }
 
 fn publish_source_badge(
@@ -2328,30 +2096,6 @@ fn publish_source_badge(
 
 /// Hızlı denemeler tükendiğinde bir kez gösterilir (`i18n.rs` anahtarı).
 const NO_OUTPUT_MESSAGE: &str = "Ses çıkışı bulunamadı; yeniden denenmeye devam edilecek.";
-
-const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 32;
-/// Çalmaya başlamadan önce tampona girmesi beklenen ses.
-const PREROLL_SECS: f64 = 0.5;
-
-/// Symphonia olağan dosya sonunu `UnexpectedEof` G/Ç hatasıyla bildirir.
-fn is_end_of_stream(err: &SymphoniaError) -> bool {
-    matches!(err, SymphoniaError::IoError(e) if e.kind() == std::io::ErrorKind::UnexpectedEof)
-}
-
-/// Tek tük bozuk paket atlanabilir; art arda gelenler ya da başka hata türleri ölümcüldür.
-fn decode_error_is_fatal(err: &SymphoniaError, consecutive: u32) -> bool {
-    match err {
-        SymphoniaError::DecodeError(_) | SymphoniaError::IoError(_) => {
-            consecutive >= MAX_CONSECUTIVE_DECODE_ERRORS
-        }
-        _ => true,
-    }
-}
-
-/// Bildirilen uzunluktan bir saniyeden fazla kısa biten akış eksiktir.
-fn is_truncated(decoded_frames: u64, expected_frames: u64, sample_rate: u32) -> bool {
-    expected_frames > 0 && decoded_frames.saturating_add(sample_rate as u64) < expected_frames
-}
 
 /// Deezer parça kimliğinden (track_id) 16-byte Blowfish şifre çözme anahtarını türetir.
 fn derive_deezer_blowfish_key(track_id: u64) -> [u8; 16] {
@@ -2445,184 +2189,26 @@ fn md5_digest(data: &[u8]) -> [u8; 16] {
     out
 }
 
-/// Paketler arasında durum koruyan, Blackman pencereli sinc yeniden örnekleyici.
-///
-/// Çıkış örneği `n`, kaynakta tam olarak `n * src / dst` konumuna karşılık gelir; bu konum
-/// tamsayı aritmetiğiyle hesaplandığından paket sınırlarında faz kayması ya da yuvarlama
-/// birikmez. Filtrenin ihtiyaç duyduğu geçmiş örnekler bir sonraki pakete taşınır ve
-/// gelecekteki örnekleri henüz gelmemiş çıkışlar bir sonraki `process` çağrısına (ya da
-/// parça sonunda `flush`'a) ertelenir. Kenar örnekleri yalnızca parçanın gerçek başında
-/// ve sonunda tekrarlanır, paket sınırlarında asla.
-struct SincResampler {
-    src_sr: u64,
-    dst_sr: u64,
-    cutoff: f64,
-    /// `history[0]` mutlak giriş indeksi `history_start`'a karşılık gelir.
-    history: Vec<(f32, f32)>,
-    history_start: u64,
-    /// Şimdiye kadar alınan toplam giriş karesi.
-    input_len: u64,
-    /// Üretilecek bir sonraki çıkış karesinin mutlak indeksi.
-    next_out: u64,
-}
-
-impl SincResampler {
-    const HALF_TAPS: u64 = 16;
-
-    fn new(src_sr: u32, dst_sr: u32) -> Self {
-        let src_sr = src_sr.max(1) as u64;
-        let dst_sr = dst_sr.max(1) as u64;
-        Self {
-            src_sr,
-            dst_sr,
-            cutoff: (dst_sr as f64 / src_sr as f64).min(1.0),
-            history: Vec::with_capacity(Self::HALF_TAPS as usize * 4),
-            history_start: 0,
-            input_len: 0,
-            next_out: 0,
-        }
-    }
-
-    fn dst_sr(&self) -> u32 {
-        self.dst_sr as u32
-    }
-
-    /// Seek sonrası gibi süreksiz bir noktadan yeniden başlamak için durumu temizler.
-    fn reset(&mut self) {
-        self.history.clear();
-        self.history_start = 0;
-        self.input_len = 0;
-        self.next_out = 0;
-    }
-
-    fn is_passthrough(&self) -> bool {
-        self.src_sr == self.dst_sr
-    }
-
-    /// Çıkış karesi `n` için kaynak konumunu (tamsayı kısım, kesir) döndürür.
-    #[inline]
-    fn source_position(&self, n: u64) -> (u64, f64) {
-        let num = n as u128 * self.src_sr as u128;
-        let dst = self.dst_sr as u128;
-        ((num / dst) as u64, (num % dst) as f64 / self.dst_sr as f64)
-    }
-
-    #[inline]
-    fn sample_at(&self, idx: i64) -> (f32, f32) {
-        if self.input_len == 0 {
-            return (0.0, 0.0);
-        }
-        // Yalnızca parçanın gerçek kenarlarında sıkıştırılır.
-        let abs = idx.clamp(0, self.input_len as i64 - 1) as u64;
-        self.history[(abs - self.history_start) as usize]
-    }
-
-    fn render(&self, int_pos: u64, frac: f64) -> (f32, f32) {
-        let half = Self::HALF_TAPS as i64;
-        let center = int_pos as i64;
-        let mut left = 0.0;
-        let mut right = 0.0;
-        let mut weight_sum = 0.0;
-
-        for tap in (center - half + 1)..=(center + half) {
-            let distance = (center - tap) as f64 + frac;
-            let window_pos = distance / half as f64;
-            if window_pos.abs() >= 1.0 {
-                continue;
-            }
-
-            let scaled_distance = distance * self.cutoff;
-            let sinc = if scaled_distance.abs() < f64::EPSILON {
-                1.0
-            } else {
-                let x = std::f64::consts::PI * scaled_distance;
-                x.sin() / x
-            };
-            let window = 0.42
-                + 0.5 * (std::f64::consts::PI * window_pos).cos()
-                + 0.08 * (2.0 * std::f64::consts::PI * window_pos).cos();
-            let weight = self.cutoff * sinc * window;
-            let sample = self.sample_at(tap);
-            left += sample.0 as f64 * weight;
-            right += sample.1 as f64 * weight;
-            weight_sum += weight;
-        }
-
-        if weight_sum.abs() > f64::EPSILON {
-            left /= weight_sum;
-            right /= weight_sum;
-        }
-        (left as f32, right as f32)
-    }
-
-    /// Bir paket girişi ekler ve tüm filtre örnekleri hazır olan çıkışları `out`'a ekler.
-    fn process(&mut self, input: &[(f32, f32)], out: &mut Vec<(f32, f32)>) {
-        if self.is_passthrough() {
-            out.extend_from_slice(input);
-            self.input_len += input.len() as u64;
-            self.next_out = self.input_len;
-            return;
-        }
-
-        self.history.extend_from_slice(input);
-        self.input_len += input.len() as u64;
-
-        loop {
-            let (int_pos, frac) = self.source_position(self.next_out);
-            // En sağdaki filtre örneği (int_pos + HALF_TAPS) henüz gelmediyse bekle.
-            if int_pos + Self::HALF_TAPS >= self.input_len {
-                break;
-            }
-            out.push(self.render(int_pos, frac));
-            self.next_out += 1;
-        }
-
-        // Sonraki çıkışın ihtiyaç duyacağı en eski örnekten önceki geçmişi at.
-        let (next_int, _) = self.source_position(self.next_out);
-        let keep_from = (next_int + 1)
-            .saturating_sub(Self::HALF_TAPS)
-            .min(self.input_len.saturating_sub(1));
-        if keep_from > self.history_start {
-            let drop = (keep_from - self.history_start) as usize;
-            self.history.drain(..drop);
-            self.history_start = keep_from;
-        }
-    }
-
-    /// Parça sonunda ertelenmiş çıkışları üretir. Toplam çıkış uzunluğu
-    /// `ceil(input_len * dst / src)` olur; yuvarlama paket başına değil, parça başına bir kez yapılır.
-    fn flush(&mut self, out: &mut Vec<(f32, f32)>) {
-        if self.is_passthrough() {
-            return;
-        }
-        loop {
-            let (int_pos, frac) = self.source_position(self.next_out);
-            if int_pos >= self.input_len {
-                break;
-            }
-            out.push(self.render(int_pos, frac));
-            self.next_out += 1;
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PushOutcome {
-    Pushed,
-    /// Kareler, tamponun artık kullanmadığı bir hızda üretilmiş; atıldı.
-    StaleRate,
-    /// Parça değişti ya da durduruldu; çözücü çıkmalı.
-    TrackChanged,
-}
-
 /// Yeniden örneklenmiş kareleri, parça hâlâ etkinse ve `rate` tamponun hızıyla
 /// eşleşiyorsa halka tampona ekler.
 fn push_frames(
+    writer: &mut Option<PcmWriter>,
     ring: &Mutex<RingBufferState>,
     generation: u64,
     rate: u32,
     frames: &[(f32, f32)],
 ) -> PushOutcome {
+    // Olağan yol: tüketici hala bu yazıcıya bağlı. Paket tek atomik
+    // yayımla görünür olur, cpal geri çağırmasıyla kilit paylaşılmaz.
+    if let Some(tx) = writer
+        && !tx.is_abandoned()
+        && tx.slots() >= frames.len()
+    {
+        tx.push_entire_slice(frames)
+            .expect("paket için yer ayrıldı");
+        return PushOutcome::Pushed;
+    }
+    let (mut tx, rx) = pcm_queue(rate as usize * 4 + frames.len().max(8192));
     let Ok(mut rb) = ring.lock() else {
         return PushOutcome::TrackChanged;
     };
@@ -2632,7 +2218,6 @@ fn push_frames(
     if rb.buffer_sample_rate != rate {
         return PushOutcome::StaleRate;
     }
-    let rb = &mut *rb;
     let samples = if rb.track_generation == generation {
         &mut rb.samples
     } else {
@@ -2641,10 +2226,15 @@ fn push_frames(
             None => return PushOutcome::TrackChanged,
         }
     };
-    for &(l, r) in frames {
-        samples.push_back(l);
-        samples.push_back(r);
+    // Çok büyük bir paket gelirse kalan kareleri yeni halkaya taşı.
+    while let Some(frame) = samples.pop() {
+        tx.push(frame).expect("yeni halka kalan kareleri alır");
     }
+    samples.0 = Some(rx);
+    drop(rb);
+    tx.push_entire_slice(frames)
+        .expect("paket için yer ayrıldı");
+    *writer = Some(tx);
     PushOutcome::Pushed
 }
 
@@ -2720,7 +2310,7 @@ fn retarget_ring(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         AudioDiagnostics, AudioEngine, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CodecParameters, DspState,
         LIMITER_THRESHOLD, MAX_CONSECUTIVE_DECODE_ERRORS, MAX_CONSECUTIVE_STREAM_ERRORS,
@@ -3186,7 +2776,7 @@ mod tests {
         let ring = Mutex::new(rb);
         for generation in [current, staged] {
             assert_eq!(
-                push_frames(&ring, generation, 48_000, &[(0.5, 0.5); 4]),
+                push_frames(&mut None, &ring, generation, 48_000, &[(0.5, 0.5); 4]),
                 PushOutcome::Pushed
             );
         }
@@ -3195,6 +2785,34 @@ mod tests {
 
     fn drain(rb: &mut RingBufferState, seek_pending: bool) -> usize {
         std::iter::from_fn(|| rb.next_frame(seek_pending)).count()
+    }
+
+    #[test]
+    fn detached_writer_cannot_publish_after_rate_change() {
+        let ring = Mutex::new(ring_mid_track(48000, 0, 0));
+        let generation = ring.lock().unwrap().track_generation;
+        let mut writer = None;
+        let frames = [(0.3, -0.3); 4];
+        assert_eq!(
+            push_frames(&mut writer, &ring, generation, 48000, &frames),
+            PushOutcome::Pushed
+        );
+        retarget_ring(
+            &mut ring.lock().unwrap(),
+            96000,
+            &AtomicBool::new(false),
+            &AtomicU64::new(0),
+        );
+        assert_eq!(
+            push_frames(&mut writer, &ring, generation, 48000, &frames),
+            PushOutcome::StaleRate
+        );
+        assert!(ring.lock().unwrap().samples.is_empty());
+        assert_eq!(
+            push_frames(&mut writer, &ring, generation, 96000, &frames),
+            PushOutcome::Pushed
+        );
+        assert_eq!(ring.lock().unwrap().next_frame(false), Some(frames[0]));
     }
 
     #[test]
@@ -3216,7 +2834,7 @@ mod tests {
         assert!(!rb.owns(current), "eski çözücü çıkmalı");
         drop(rb);
         assert_eq!(
-            push_frames(&ring, current, 48_000, &[(0.1, 0.1)]),
+            push_frames(&mut None, &ring, current, 48_000, &[(0.1, 0.1)]),
             PushOutcome::TrackChanged
         );
     }
@@ -3246,7 +2864,7 @@ mod tests {
             cancel(&mut ring.lock().unwrap());
             assert!(!ring.lock().unwrap().owns(staged));
             assert_eq!(
-                push_frames(&ring, staged, 48_000, &[(0.9, 0.9)]),
+                push_frames(&mut None, &ring, staged, 48_000, &[(0.9, 0.9)]),
                 PushOutcome::TrackChanged,
                 "eski çözücü yazamaz"
             );
@@ -3321,10 +2939,10 @@ mod tests {
         })
     }
 
-    const FLAC_BLOCK: usize = 4096;
+    pub(crate) const FLAC_BLOCK: usize = 4096;
 
     /// 44,1 kHz / 16 bit stereo FLAC; `sample(i)` dosyanın `i`. karesidir (iki kanal aynı).
-    fn flac_with(
+    pub(crate) fn flac_with(
         declared_blocks: u8,
         written_blocks: u8,
         sample: impl Fn(usize) -> i16,
@@ -3656,10 +3274,12 @@ mod tests {
         rb.decoding_finished = false;
         rb.played_frames = sr as u64 * played_secs;
         rb.total_frames = sr as u64 * 180;
-        rb.samples.extend(std::iter::repeat_n(
-            0.1,
-            sr as usize * 2 * buffered_secs as usize,
-        ));
+        let count = sr as usize * buffered_secs as usize;
+        let (mut tx, rx) = super::pcm_queue(count.max(1));
+        for _ in 0..count {
+            tx.push((0.1, 0.1)).unwrap();
+        }
+        rb.samples.0 = Some(rx);
         rb
     }
 
@@ -3720,19 +3340,19 @@ mod tests {
         let frames = [(0.5, -0.5); 4];
 
         assert_eq!(
-            push_frames(&ring, generation, 192_000, &frames),
+            push_frames(&mut None, &ring, generation, 192_000, &frames),
             PushOutcome::StaleRate
         );
         assert!(ring.lock().unwrap().samples.is_empty());
 
         assert_eq!(
-            push_frames(&ring, generation, 48_000, &frames),
+            push_frames(&mut None, &ring, generation, 48_000, &frames),
             PushOutcome::Pushed
         );
         assert_eq!(ring.lock().unwrap().samples.len(), 8);
 
         assert_eq!(
-            push_frames(&ring, generation + 1, 48_000, &frames),
+            push_frames(&mut None, &ring, generation + 1, 48_000, &frames),
             PushOutcome::TrackChanged
         );
     }
