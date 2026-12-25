@@ -22,7 +22,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
 use blowfish::Blowfish;
+#[cfg(target_os = "linux")]
 use cbc::cipher::{BlockDecryptMut, InnerIvInit, KeyInit, block_padding::NoPadding};
 use reqwest::StatusCode;
 use reqwest::blocking::{Client, Response};
@@ -33,6 +35,7 @@ use crate::audio_cache::{CacheWriter, PendingEntry};
 
 /// Deezer şifreleme şeridi.
 pub const STRIPE: u64 = 2048;
+#[cfg(target_os = "linux")]
 const IV: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 const READ_CHUNK: usize = 64 * 1024;
 /// Okuyucunun beklediği konum açık bağlantının "erişimi" içindeyse yeni istek
@@ -86,11 +89,13 @@ pub fn shared_client() -> Result<Client, String> {
 }
 
 /// Deezer şerit şifresini çözer. Anahtar düzeni bir kez kurulur.
+#[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub struct StripeDecryptor {
     cipher: Blowfish,
 }
 
+#[cfg(target_os = "linux")]
 impl StripeDecryptor {
     pub fn new(key: &[u8; 16]) -> Self {
         Self {
@@ -358,7 +363,9 @@ struct Downloader {
     shared: Arc<Shared>,
     client: Client,
     url: String,
-    decryptor: StripeDecryptor,
+    /// `None`: akış zaten açık (şifresiz) gelir.
+    #[cfg(target_os = "linux")]
+    decryptor: Option<StripeDecryptor>,
     cancelled: CancelFn,
     failures: u32,
     cache: Option<CacheWriter>,
@@ -450,7 +457,7 @@ impl Downloader {
                 state.data[start as usize..end as usize].to_vec()
             };
             if let Err(error) = writer.append(&chunk) {
-                eprintln!("[Nocturne Linux] Parça önbelleğe yazılamadı: {error}");
+                eprintln!("[Nocturne] Parça önbelleğe yazılamadı: {error}");
                 self.cache = None;
                 return;
             }
@@ -459,7 +466,7 @@ impl Downloader {
             && writer.is_complete()
             && let Err(error) = writer.commit()
         {
-            eprintln!("[Nocturne Linux] Parça önbelleğe kaydedilemedi: {error}");
+            eprintln!("[Nocturne] Parça önbelleğe kaydedilemedi: {error}");
         }
     }
 
@@ -485,8 +492,13 @@ impl Downloader {
         if full == 0 {
             return;
         }
-        let mut block: Vec<u8> = conn.pending.drain(..full).collect();
-        self.decryptor.decrypt(conn.offset / STRIPE, &mut block);
+        let block: Vec<u8> = conn.pending.drain(..full).collect();
+        #[cfg(target_os = "linux")]
+        let mut block = block;
+        #[cfg(target_os = "linux")]
+        if let Some(decryptor) = &self.decryptor {
+            decryptor.decrypt(conn.offset / STRIPE, &mut block);
+        }
         self.shared.lock().write(conn.offset, &block);
         self.shared.changed.notify_all();
         conn.offset += full as u64;
@@ -522,7 +534,7 @@ impl Downloader {
             self.shared.changed.notify_all();
             return false;
         }
-        eprintln!("[Nocturne Linux] Akış bağlantısı yeniden kuruluyor: {message}");
+        eprintln!("[Nocturne] Akış bağlantısı yeniden kuruluyor: {message}");
         // İptal beklemeyi kısaltır: kapanış bildirimi uyandırır.
         drop(self.shared.wait(state, RECONNECT_BACKOFF * self.failures));
         true
@@ -531,10 +543,11 @@ impl Downloader {
 
 /// İlk isteği açar (HTTP hataları hemen bildirilsin diye çağıranın iş
 /// parçacığında) ve indiriciyi başlatır. İptal edilmişse `Ok(None)`.
+/// `key` yalnızca Linux'ta vardır; Windows yolu şifreli akış kabul etmez.
 pub fn open(
     client: Client,
     url: String,
-    key: &[u8; 16],
+    #[cfg(target_os = "linux")] key: Option<&[u8; 16]>,
     duration_sec: f64,
     cancelled: CancelFn,
     cache: Option<PendingEntry>,
@@ -563,7 +576,8 @@ pub fn open(
         shared: Arc::clone(&shared),
         client,
         url,
-        decryptor: StripeDecryptor::new(key),
+        #[cfg(target_os = "linux")]
+        decryptor: key.map(StripeDecryptor::new),
         cancelled: Arc::clone(&cancelled),
         failures: 0,
         cache,
@@ -593,12 +607,12 @@ pub struct ProgressiveReader {
 }
 
 impl ProgressiveReader {
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     fn fetched(&self) -> u64 {
         self.shared.lock().fetched
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     fn downgrade(&self) -> std::sync::Weak<Shared> {
         Arc::downgrade(&self.shared)
     }
@@ -687,7 +701,7 @@ impl Drop for ProgressiveReader {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) mod test_server {
     //! Testler için aralık destekli, yavaşlatılabilir yerel HTTP sunucusu.
 
@@ -838,7 +852,7 @@ pub(crate) mod test_server {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::test_server::{ServerOptions, serve};
     use super::*;
@@ -881,7 +895,7 @@ mod tests {
         open(
             client(),
             url.to_string(),
-            &KEY,
+            Some(&KEY),
             duration_sec,
             cancelled,
             None,
@@ -1246,7 +1260,7 @@ mod tests {
             assert_ne!(err.kind(), io::ErrorKind::UnexpectedEof);
             assert!(!err.to_string().contains("gizli"), "{err}");
         }
-        let err = open(client(), rejected, &KEY, 0.0, never(), None)
+        let err = open(client(), rejected, Some(&KEY), 0.0, never(), None)
             .err()
             .expect("403 reddedilmeli");
         assert!(err.contains("403") && !err.contains("gizli"), "{err}");
@@ -1263,7 +1277,7 @@ mod tests {
         open(
             client(),
             url.to_string(),
-            &KEY,
+            Some(&KEY),
             duration_sec,
             never(),
             pending,
@@ -1355,7 +1369,7 @@ mod tests {
     fn cancelled_open_is_not_an_error() {
         let url = serve_raw("200 OK", 1_000, 10, Duration::ZERO, Duration::ZERO);
         assert!(matches!(
-            open(client(), url, &KEY, 0.0, Arc::new(|| true), None),
+            open(client(), url, Some(&KEY), 0.0, Arc::new(|| true), None),
             Ok(None)
         ));
     }

@@ -27,7 +27,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
@@ -136,7 +135,10 @@ impl AudioFormat {
     fn ideal_for(quality: AudioQuality) -> Self {
         match quality {
             AudioQuality::Standard => Self::Mp3128,
+            #[cfg(not(target_os = "windows"))]
             AudioQuality::High => Self::Mp3320,
+            #[cfg(target_os = "windows")]
+            AudioQuality::Superior => Self::Mp3320,
             AudioQuality::HiFi | AudioQuality::Master => Self::Flac,
         }
     }
@@ -238,7 +240,7 @@ impl AudioCache {
     /// Dizini okur ve artıkları temizler. Anahtar ayrıca [`Self::set_key`] ile verilir.
     pub fn open(dir: PathBuf, enabled: bool, max_bytes: u64) -> Arc<Self> {
         let loaded = fs::create_dir_all(&dir)
-            .and_then(|()| fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)))
+            .and_then(|()| restrict_dir(&dir))
             .and_then(|()| load_index(&dir));
         let (mut index, broken) = match loaded {
             Ok(index) => (index, false),
@@ -410,6 +412,19 @@ impl AudioCache {
         AudioFormat::BEST_FIRST
             .into_iter()
             .find_map(|format| self.checkout(track_id, format))
+    }
+
+    /// Bu istek için ağa gitmeden çalınabilecek kopya. Çevrimdışıyken her kalite olur.
+    pub fn playable_copy(
+        self: &Arc<Self>,
+        track_id: u64,
+        quality: AudioQuality,
+    ) -> Option<CachedTrack> {
+        self.lookup(track_id, quality).or_else(|| {
+            self.is_offline()
+                .then(|| self.lookup_any(track_id))
+                .flatten()
+        })
     }
 
     /// Tam olarak bu biçimdeki kopya. Deezer'ın `quality` için bu biçimi
@@ -672,6 +687,16 @@ fn api_reachable() -> bool {
         .is_ok_and(|client| client.head(PROBE_URL).send().is_ok())
 }
 
+/// Dizin yalnızca kullanıcıya açık olsun. Windows'ta kullanıcı profilinin
+/// devralınan erişim listesi bunu zaten sağlar.
+fn restrict_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 fn load_index(dir: &Path) -> io::Result<Index> {
     let raw = match fs::read(dir.join(INDEX_FILE)) {
         Ok(raw) => raw,
@@ -704,6 +729,7 @@ fn save_index(dir: &Path, index: &Index) -> io::Result<()> {
     let mut file = File::create(&temp)?;
     file.write_all(&json)?;
     file.sync_all()?;
+    drop(file);
     fs::rename(&temp, dir.join(INDEX_FILE))
 }
 
@@ -713,7 +739,23 @@ fn part_is_live(name: &str) -> bool {
         .nth(1)
         .and_then(|tag| tag.split('-').next())
         .and_then(|pid| pid.parse::<u32>().ok())
-        .is_some_and(|pid| pid != std::process::id() && Path::new(&format!("/proc/{pid}")).exists())
+        .is_some_and(|pid| pid != std::process::id() && process_is_alive(pid))
+}
+
+#[cfg(target_os = "linux")]
+fn process_is_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(target_os = "windows")]
+fn process_is_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: tanıtıcı yalnızca burada kullanılır ve hemen kapatılır.
+    unsafe {
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+            .is_ok_and(|handle| CloseHandle(handle).is_ok())
+    }
 }
 
 /// Yarım `.part` dosyalarını, dizinde olmayan `.enc` dosyalarını ve dosyası
@@ -864,12 +906,11 @@ impl PendingEntry {
             self.format.deezer_name(),
             std::process::id()
         ));
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&part)
-            .ok()?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&part).ok()?;
         if file.write_all(&header).is_err() {
             let _ = fs::remove_file(&part);
             return None;
@@ -1183,6 +1224,11 @@ pub(crate) mod tests {
             cache.set_key(Some(CacheKey::new([7; 32])));
             cache.mark_verified();
             Self { cache, dir }
+        }
+
+        /// Bağlantı denetimi testte gerçek ağa çıkmasın.
+        pub(crate) fn never_probe(&self) {
+            self.cache.probing.store(true, Ordering::SeqCst);
         }
 
         fn reopen(&mut self, key: [u8; 32]) {

@@ -4,16 +4,16 @@
 mod linux_icon;
 mod spatial_audio;
 
-#[cfg(target_os = "linux")]
+// Windows'ta önbelleği yöneten arayüz (boyut, temizleme, çevrimdışı liste) yok.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 mod audio_cache;
-#[cfg(target_os = "linux")]
 mod audio_cache_key;
+mod audio_core;
 #[cfg(windows)]
 mod audio_engine;
 #[cfg(target_os = "linux")]
 #[path = "audio_engine_linux.rs"]
 mod audio_engine;
-#[cfg(target_os = "linux")]
 mod gapless;
 #[cfg(target_os = "linux")]
 mod linux_auth_window;
@@ -21,9 +21,14 @@ mod linux_auth_window;
 mod linux_deps;
 #[cfg(target_os = "linux")]
 mod mpris_linux;
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod native_player;
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod native_session;
 #[cfg(target_os = "linux")]
 mod output_recovery;
-#[cfg(target_os = "linux")]
 mod progressive_stream;
 #[cfg(target_os = "linux")]
 mod update_install;
@@ -158,10 +163,8 @@ struct AppConfig {
     #[serde(default)]
     linux_deps_warning_suppressed: bool,
     /// Çalınan parçalar şifreli olarak diske kaydedilsin.
-    #[cfg(target_os = "linux")]
-    #[serde(default = "default_true")]
+    #[serde(default = "default_audio_cache_enabled")]
     audio_cache_enabled: bool,
-    #[cfg(target_os = "linux")]
     #[serde(default = "default_audio_cache_limit_mb")]
     audio_cache_limit_mb: u32,
     /// Yalnızca önbellekteki parçalar çalınsın.
@@ -170,7 +173,12 @@ struct AppConfig {
     offline_mode: bool,
 }
 
-#[cfg(target_os = "linux")]
+/// Windows ayarlarında önbelleği açıp kapatacak ya da silecek bir denetim henüz yok;
+/// orada yalnızca `config.json`'da açıkça istenirse diske yazılır.
+fn default_audio_cache_enabled() -> bool {
+    cfg!(target_os = "linux")
+}
+
 fn default_audio_cache_limit_mb() -> u32 {
     audio_cache::DEFAULT_LIMIT_MB
 }
@@ -204,9 +212,7 @@ impl Default for AppConfig {
             window_maximized: false,
             #[cfg(target_os = "linux")]
             linux_deps_warning_suppressed: false,
-            #[cfg(target_os = "linux")]
-            audio_cache_enabled: true,
-            #[cfg(target_os = "linux")]
+            audio_cache_enabled: default_audio_cache_enabled(),
             audio_cache_limit_mb: audio_cache::DEFAULT_LIMIT_MB,
             #[cfg(target_os = "linux")]
             offline_mode: false,
@@ -709,7 +715,6 @@ pub struct NocturneApp {
     audio_diag_revision: u64,
     #[cfg(target_os = "linux")]
     linux_deps: LinuxDepsUi,
-    #[cfg(target_os = "linux")]
     pub audio_cache: Arc<audio_cache::AudioCache>,
     #[cfg(target_os = "linux")]
     audio_cache_revision: u64,
@@ -736,17 +741,10 @@ impl NocturneApp {
             OutputShareMode::Shared
         };
 
+        let audio_cache = Self::open_audio_cache(&cfg);
+
         #[cfg(windows)]
         let (engine, audio) = {
-            let engine = DeezerEngine::spawn_with_eq(
-                cfg.eq_enabled,
-                cfg.eq_bands,
-                init_preamp,
-                initial_mode == OutputShareMode::Shared,
-                init_vol,
-                cfg.audio_quality,
-                cfg.normalize_volume,
-            );
             let audio = Arc::new(AudioEngine::start(
                 initial_mode,
                 cfg.eq_enabled,
@@ -755,6 +753,17 @@ impl NocturneApp {
                 cfg.selected_device_id.clone(),
             ));
             audio.set_spatial(cfg.spatial_enabled, cfg.spatial_mode);
+            let engine = DeezerEngine::spawn_with_eq(
+                audio.clone(),
+                cfg.eq_enabled,
+                cfg.eq_bands,
+                init_preamp,
+                initial_mode == OutputShareMode::Shared,
+                init_vol,
+                cfg.audio_quality,
+                cfg.normalize_volume,
+                Arc::clone(&audio_cache),
+            );
             (engine, audio)
         };
 
@@ -767,9 +776,6 @@ impl NocturneApp {
         } else {
             (cfg.linux_sample_rate, cfg.linux_bit_depth)
         };
-
-        #[cfg(target_os = "linux")]
-        let audio_cache = Self::open_audio_cache(&cfg);
 
         #[cfg(target_os = "linux")]
         let (engine, audio) = {
@@ -965,7 +971,10 @@ impl NocturneApp {
                                     // Linux'ta parça sonunu motor bildirir (`TrackEnded` ya
                                     // da `TrackAdvanced`); erken ilerlemek sonu keser ve
                                     // kesintisiz geçişi bozar.
-                                    let ends_by_position = !cfg!(target_os = "linux");
+                                    #[cfg(target_os = "linux")]
+                                    let ends_by_position = false;
+                                    #[cfg(target_os = "windows")]
+                                    let ends_by_position = !st.native;
                                     let near_end = ends_by_position
                                         && seek_settled
                                         && app.state.duration > 3.0
@@ -1002,7 +1011,6 @@ impl NocturneApp {
                                     should_notify = true;
                                 }
                             }
-                            #[cfg(target_os = "linux")]
                             EngineEvent::TrackAdvanced {
                                 track_id,
                                 play_sequence,
@@ -1177,7 +1185,6 @@ impl NocturneApp {
 
                     // Atlama, sıra, karışık ya da tekrar değişimi adayı değiştirir;
                     // motor eski hazırlığı o zaman atar.
-                    #[cfg(target_os = "linux")]
                     app.engine.set_next_track(app.gapless_next_track());
 
                     while let Ok(res) = app.bg_rx.try_recv() {
@@ -1647,7 +1654,6 @@ impl NocturneApp {
                 suppressed: cfg.linux_deps_warning_suppressed,
                 ..LinuxDepsUi::default()
             },
-            #[cfg(target_os = "linux")]
             audio_cache,
             #[cfg(target_os = "linux")]
             audio_cache_revision: 0,
@@ -1657,7 +1663,6 @@ impl NocturneApp {
     }
 
     /// Dizini okur; anahtarı (anahtarlık yanıtı gecikebilir) arka planda yükler.
-    #[cfg(target_os = "linux")]
     fn open_audio_cache(cfg: &AppConfig) -> Arc<audio_cache::AudioCache> {
         let choices = audio_cache::LIMIT_CHOICES_MB;
         let limit_mb = cfg
@@ -1668,7 +1673,13 @@ impl NocturneApp {
             cfg.audio_cache_enabled,
             u64::from(limit_mb) * audio_cache::MIB,
         );
+        #[cfg(target_os = "linux")]
         cache.set_offline_mode(cfg.offline_mode);
+        // Windows'ta oturum sırasında açılamaz: kapalıyken anahtar da üretilmez.
+        #[cfg(target_os = "windows")]
+        if !cfg.audio_cache_enabled {
+            return cache;
+        }
         let loading = Arc::clone(&cache);
         thread::spawn(move || {
             let key = audio_cache_key::resolve(loading.expected_key_id().as_deref());
@@ -2276,9 +2287,7 @@ impl NocturneApp {
             window_maximized: self.last_window_maximized,
             #[cfg(target_os = "linux")]
             linux_deps_warning_suppressed: self.linux_deps.suppressed,
-            #[cfg(target_os = "linux")]
             audio_cache_enabled: self.audio_cache.is_enabled(),
-            #[cfg(target_os = "linux")]
             audio_cache_limit_mb: (self.audio_cache.max_bytes() / audio_cache::MIB) as u32,
             #[cfg(target_os = "linux")]
             offline_mode: self.audio_cache.offline_mode(),
@@ -3696,7 +3705,6 @@ impl NocturneApp {
     }
 
     /// Parça kendiliğinden bitince çalınacak kuyruk konumu.
-    #[cfg(target_os = "linux")]
     fn gapless_next_index(&self) -> Option<usize> {
         let index =
             gapless::next_queue_index(self.queue.len(), self.queue_index, self.repeat_mode)?;
@@ -3706,7 +3714,6 @@ impl NocturneApp {
         self.adjacent_queue_index(self.queue_index?, true)
     }
 
-    #[cfg(target_os = "linux")]
     fn gapless_next_track(&self) -> Option<u64> {
         self.gapless_next_index()
             .and_then(|index| self.queue.get(index))
@@ -3715,7 +3722,6 @@ impl NocturneApp {
 
     /// Motor sıradaki parçaya kendiliğinden geçti: arayüzü yeni parçaya taşı.
     /// Motora yeni bir oynatma isteği gönderilmez.
-    #[cfg(target_os = "linux")]
     fn apply_gapless_advance(&mut self, track_id: u64) {
         let next = self
             .gapless_next_index()

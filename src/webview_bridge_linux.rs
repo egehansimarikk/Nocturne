@@ -1,6 +1,4 @@
-use crate::audio_cache::{
-    AudioCache, AudioFormat, CachedTrack, TrackInfo, VERIFICATION_REQUIRED_MESSAGE,
-};
+use crate::audio_cache::{AudioCache, CachedTrack, TrackInfo, VERIFICATION_REQUIRED_MESSAGE};
 use crate::audio_engine::{AudioEngine, OutputShareMode, StreamInput, StreamSource};
 use crate::gapless::{Action, Playback, Prebuffer};
 use serde::{Deserialize, Serialize};
@@ -471,20 +469,6 @@ fn offline_message(cache: &AudioCache) -> &'static str {
     }
 }
 
-/// Bu istek için ağa gitmeden çalınabilecek kopya. Çevrimdışıyken her kalite olur.
-fn cached_copy(
-    cache: &Arc<AudioCache>,
-    track_id: u64,
-    quality: AudioQuality,
-) -> Option<CachedTrack> {
-    cache.lookup(track_id, quality).or_else(|| {
-        cache
-            .is_offline()
-            .then(|| cache.lookup_any(track_id))
-            .flatten()
-    })
-}
-
 fn cached_stream(track_id: u64, track: CachedTrack) -> (StreamSource, TrackMetadataCache) {
     let info = track.info.clone();
     (
@@ -515,28 +499,21 @@ fn network_stream(
     payload: ResolvedStreamPayload,
 ) -> (StreamSource, TrackMetadataCache) {
     let track_id = payload.track_id;
-    let format = AudioFormat::from_deezer(&payload.format);
-    if let Some(track) = format.and_then(|f| cache.lookup_served(track_id, f, quality)) {
-        return cached_stream(track_id, track);
+    let info = TrackInfo {
+        title: payload.title.clone(),
+        artist: payload.artist.clone(),
+        artwork: payload.artwork.clone(),
+        duration_sec: payload.duration_sec,
+    };
+    let url = payload.stream_url.clone();
+    match StreamInput::resolved(cache, quality, track_id, &payload.format, url, info) {
+        StreamInput::Cached(track) => cached_stream(track_id, track),
+        input => {
+            let (mut stream, meta) = payload.into_stream_and_metadata();
+            stream.input = input;
+            (stream, meta)
+        }
     }
-    let pending = format.and_then(|format| {
-        cache.pending(
-            track_id,
-            format,
-            quality,
-            TrackInfo {
-                title: payload.title.clone(),
-                artist: payload.artist.clone(),
-                artwork: payload.artwork.clone(),
-                duration_sec: payload.duration_sec,
-            },
-        )
-    });
-    let (mut stream, meta) = payload.into_stream_and_metadata();
-    if let StreamInput::Network { cache, .. } = &mut stream.input {
-        *cache = pending;
-    }
-    (stream, meta)
 }
 
 fn playback_error_event(track_id: u64, message: String) -> EngineEvent {
@@ -1538,7 +1515,7 @@ impl DeezerEngine {
                         meta_cache.pending_switch = true;
                         resolving.begin(track_id, std::time::Instant::now());
                         native_audio.begin_load(track_id);
-                        if let Some(track) = cached_copy(&cache, track_id, stream_quality) {
+                        if let Some(track) = cache.playable_copy(track_id, stream_quality) {
                             resolving.set_current(track_id);
                             let (stream, meta) = cached_stream(track_id, track);
                             meta_cache = meta;
@@ -1776,7 +1753,7 @@ impl DeezerEngine {
             match prebuffer.tick(std::time::Instant::now(), playback, poll.staged_track_id) {
                 Action::None => {}
                 Action::Resolve { track_id, token } => {
-                    if let Some(track) = cached_copy(&cache, track_id, stream_quality) {
+                    if let Some(track) = cache.playable_copy(track_id, stream_quality) {
                         let (stream, meta) = cached_stream(track_id, track);
                         if native_audio.stage_next(stream) {
                             prebuffer.staged(track_id, meta);

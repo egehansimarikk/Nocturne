@@ -1,7 +1,9 @@
+#[path = "windows_playback.rs"]
+mod windows_playback;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -108,6 +110,8 @@ pub struct PlaybackState {
     pub volume: f64,
     #[serde(default)]
     pub pending_switch: bool,
+    #[serde(skip)]
+    pub native: bool,
 }
 
 fn default_volume() -> f64 {
@@ -138,6 +142,11 @@ pub enum EngineEvent {
         playlist_id: u64,
     },
     TrackEnded,
+    /// Ses, önceden hazırlanan sıradaki parçaya kesintisiz geçti.
+    TrackAdvanced {
+        track_id: u64,
+        play_sequence: u64,
+    },
     Ready,
     LoginWindowClosed,
 }
@@ -279,6 +288,10 @@ fn get_webview_shared() -> Option<&'static WebViewShared> {
 
 pub struct DeezerEngine {
     pub rx: Receiver<EngineEvent>,
+    /// Arayüzün son oynatma isteği; ondan eski geçiş olayları yok sayılır.
+    play_sequence: AtomicU64,
+    /// Köprüye bildirilen son aday (`None` = bildirilmedi).
+    sent_next_track: Mutex<Option<Option<u64>>>,
 }
 
 impl DeezerEngine {
@@ -300,7 +313,9 @@ impl Drop for DeezerEngine {
 
 impl DeezerEngine {
     /// WebView2'yi arka planda (görünmez pencerede) başlangıç EQ, ses seviyesi ve akış kalitesiyle başlatır.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_with_eq(
+        audio: Arc<crate::audio_engine::AudioEngine>,
         enabled: bool,
         bands: [f32; 10],
         preamp_db: f32,
@@ -308,6 +323,7 @@ impl DeezerEngine {
         initial_volume: f32,
         quality: AudioQuality,
         normalize_volume: bool,
+        cache: Arc<crate::audio_cache::AudioCache>,
     ) -> Self {
         let initial_eq = EqState {
             enabled,
@@ -344,32 +360,59 @@ impl DeezerEngine {
 
         let shared_for_thread = shared.clone();
         thread::spawn(move || {
+            windows_playback::init(audio, cache, quality, clamped_vol);
             webview_thread_main(stopped, shared_for_thread, tx, outbox_rx);
         });
 
-        Self { rx }
+        Self {
+            rx,
+            play_sequence: AtomicU64::new(0),
+            sent_next_track: Mutex::new(None),
+        }
     }
 
-    #[allow(dead_code)]
-    pub fn spawn() -> Self {
-        let def = EqState::default();
-        Self::spawn_with_eq(
-            def.enabled,
-            def.bands,
-            def.preamp_db,
-            def.apply_in_webview,
-            1.0,
-            AudioQuality::HiFi,
-            false,
-        )
+    fn begin_play_request(&self) {
+        let sequence = self.play_sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        self.forget_next_track();
+        let payload =
+            serde_json::json!({ "type": "ui_sequence", "sequence": sequence }).to_string();
+        post_msg_to_webview(&payload);
+    }
+
+    /// Bir geçiş olayı hâlâ arayüzün son isteğine mi ait.
+    pub fn is_current_play_sequence(&self, sequence: u64) -> bool {
+        self.play_sequence.load(Ordering::SeqCst) == sequence
+    }
+
+    /// Sıradaki adayı bildirir; yalnızca değiştiğinde köprüye gider.
+    pub fn set_next_track(&self, next: Option<u64>) {
+        let Ok(mut sent) = self.sent_next_track.lock() else {
+            return;
+        };
+        if *sent != Some(next) {
+            *sent = Some(next);
+            let payload = serde_json::json!({ "type": "next_track", "id": next }).to_string();
+            post_msg_to_webview(&payload);
+        }
+    }
+
+    /// Köprü adayı unuttu; sıradaki bildirim aynı olsa da gönderilsin.
+    pub fn forget_next_track(&self) {
+        if let Ok(mut sent) = self.sent_next_track.lock() {
+            *sent = None;
+        }
     }
 
     pub fn send_command(&self, cmd: &str) {
+        if cmd == "stop" {
+            self.begin_play_request();
+        }
         let payload = serde_json::json!({ "type": "cmd", "val": cmd }).to_string();
         post_msg_to_webview(&payload);
     }
 
     pub fn play_track_id(&self, track_id: u64) {
+        self.begin_play_request();
         let payload = serde_json::json!({ "type": "play_track", "id": track_id }).to_string();
         post_msg_to_webview(&payload);
         self.refresh_playlists();
@@ -843,7 +886,12 @@ fn start_webview_environment(hwnd: HWND, tx: &Sender<EngineEvent>) {
                                             && !raw.is_null()
                                         {
                                             let msg = raw.to_string().unwrap_or_default();
-                                            if let Some(json) = msg.strip_prefix("NOCTURNE_STATE:")
+                                            if let Some(json) = msg.strip_prefix("NOCTURNE_NATIVE:")
+                                            {
+                                                windows_playback::resolved(json);
+                                            } else if let Some(json) =
+                                                msg.strip_prefix("NOCTURNE_STATE:")
+                                                && !windows_playback::active()
                                             {
                                                 if let Ok(st) =
                                                     serde_json::from_str::<PlaybackState>(json)
@@ -892,7 +940,9 @@ fn start_webview_environment(hwnd: HWND, tx: &Sender<EngineEvent>) {
                                                             playlist_id: result.playlist_id,
                                                         });
                                                 }
-                                            } else if msg == "NOCTURNE_TRACK_ENDED" {
+                                            } else if msg == "NOCTURNE_TRACK_ENDED"
+                                                && !windows_playback::active()
+                                            {
                                                 let _ = tx_msg.send(EngineEvent::TrackEnded);
                                             } else if msg == "NOCTURNE_READY" {
                                                 let _ = tx_msg.send(EngineEvent::Ready);
@@ -1009,7 +1059,8 @@ fn webview_thread_main(
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
-    init_hidden_webview(tx);
+    init_hidden_webview(tx.clone());
+    let mut last_state = std::time::Instant::now();
 
     let mut msg = MSG::default();
     loop {
@@ -1018,6 +1069,9 @@ fn webview_thread_main(
         }
 
         while let Ok(json_msg) = outbox_rx.try_recv() {
+            let Some(json_msg) = windows_playback::command(json_msg) else {
+                continue;
+            };
             if let Ok(wide) = U16CString::from_str(&json_msg) {
                 unsafe {
                     if let Some(sh) = WEBVIEW_SHARED.get() {
@@ -1030,6 +1084,10 @@ fn webview_thread_main(
             }
         }
 
+        if last_state.elapsed() >= std::time::Duration::from_millis(100) {
+            windows_playback::tick(&tx);
+            last_state = std::time::Instant::now();
+        }
         unsafe {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
@@ -1129,6 +1187,7 @@ fn get_webview_data_dir() -> PathBuf {
 fn build_bridge_script(eq: EqState, initial_volume: f32, quality: StreamQualityState) -> String {
     let vol_str = format!("{:.3}", initial_volume.clamp(0.0, 1.0));
     bridge_script_template()
+        .replace("__NATIVE_RESOLVER__", include_str!("windows_resolver.js"))
         .replace("__NOCTURNE_EQ_INIT__", &eq.init_json())
         .replace("__NOCTURNE_VOL_INIT__", &vol_str)
         .replace("__NOCTURNE_QUALITY_INIT__", &quality.init_json())
@@ -2427,14 +2486,31 @@ fn bridge_script_template() -> &'static str {
             }
         };
 
+        __NATIVE_RESOLVER__
         if (window.chrome && window.chrome.webview) {
             window.chrome.webview.addEventListener('message', (event) => {
                 try {
                     const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
                     if (!data || !data.type) return;
-                    if (data.type === 'play_track') {
+                    if (data.type === 'resolve_native') {
+                        window.__nativePlayback = true;
+                        window.__resumeWeb = null;
+                        resolveNative(data);
+                    } else if (data.type === 'prefetch_native') {
+                        resolveNative(data, true);
+                    } else if (data.type === 'native_hold') {
+                        window.__nativePlayback = true;
+                        window.__resumeWeb = null;
+                        window.__nocturneCommand('stop');
+                    } else if (data.type === 'play_track' || data.type === 'web_play') {
+                        window.__nativePlayback = false;
+                        window.__resumeWeb = data.position || data.paused ? data : null;
                         window.__nocturnePlayTrack(data.id);
                     } else if (data.type === 'cmd') {
+                        if (data.val === 'stop') {
+                            window.__nativePlayback = false;
+                            window.__resumeWeb = null;
+                        }
                         window.__nocturneCommand(data.val);
                     } else if (data.type === 'fetch_playlists') {
                         window.__nocturneFetchPlaylists();
@@ -2466,6 +2542,11 @@ fn bridge_script_template() -> &'static str {
 
         window.__pushNocturneState = () => {
             try {
+                if (window.__nativePlayback) {
+                    const media = getActiveMedia();
+                    if (media && !media.paused) stopBrowserPlaybackOnly();
+                    return;
+                }
                 const song = getDzCurrentSong();
                 const reportedId = Number(song?.SNG_ID || window.dzPlayer?.songId || 0);
                 const expectedId = Number(window.__nocturneExpectedTrackId || 0);
@@ -2496,6 +2577,13 @@ fn bridge_script_template() -> &'static str {
                     ? !media.paused
                     : Boolean(window.dzPlayer?.playing || navigator.mediaSession?.playbackState === 'playing');
 
+                const resume = window.__resumeWeb;
+                if (resume && resume.id === reportedId && expectedId === reportedId && isPlaying && dur > 0) {
+                    window.__resumeWeb = null;
+                    if (resume.position) window.__nocturneCommand('seek:' + resume.position);
+                    if (resume.paused) window.__nocturneCommand('toggle');
+                    return;
+                }
                 const seekSettled = Date.now() - window.__nocturneLastSeekAt > 650;
                 if (!isSwitching && seekSettled && dur > 3.0 && cur >= dur - 0.35) {
                     notifyTrackEndedOnce(media);

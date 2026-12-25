@@ -4099,6 +4099,7 @@ dependencies = [
  "md-5",
  "raw-window-handle",
  "reqwest",
+ "rtrb",
  "secret-service",
  "serde",
  "serde_json",
@@ -5552,6 +5553,12 @@ checksum = "9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907"
 dependencies = [
  "memchr",
 ]
+
+[[package]]
+name = "rtrb"
+version = "0.3.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fae8ee26b0371a29a77d2b2d6b3ae13aa81def6f9bf1b1b92a32d279a5e709b7"
 
 [[package]]
 name = "rustc-demangle"

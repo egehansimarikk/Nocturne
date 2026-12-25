@@ -25,7 +25,7 @@ Nocturne is free software, released under the [GNU General Public License v3.0 o
 ### ✨ Key Features
 
 * **Native UI (GPUI):** GPU-accelerated rendering, ambient lighting based on album art, and five themes: *Nocturne Obsidian*, *AMOLED Pure Black*, *Midnight Nebula*, *Studio Warm Vinyl* and *Nordic Slate*.
-* **Audio cache & offline mode (Linux):** Played tracks are stored under `~/.local/share/Nocturne/cache/audio_cache`, encrypted with XChaCha20-Poly1305. The per-installation key is kept in your keyring (Secret Service), or in `~/.config/Nocturne/audio_cache.key` (readable only by you) if there is no keyring. A track is cached once it has downloaded completely. Windows plays through the Deezer web player, so neither feature is available there.
+* **Audio cache & offline mode (Linux):** Played tracks are stored under `~/.local/share/Nocturne/cache/audio_cache`, encrypted with XChaCha20-Poly1305. The per-installation key is kept in your keyring (Secret Service), or in `~/.config/Nocturne/audio_cache.key` (readable only by you) if there is no keyring. A track is cached once it has downloaded completely. Windows has no offline mode; there the cache only covers natively played tracks and is off unless you set `"audio_cache_enabled": true` in `%LOCALAPPDATA%\Nocturne\config.json`.
 * **Audio & DSP:**
   * **10-Band Equalizer** (`32 Hz` to `16 kHz`) with preamp, built-in presets (*Flat*, *Harman Over-Ear*, *Vocal & Acoustic* and more) and your own saved presets.
   * **Spatial audio** modes: *Subtle Crossfeed*, *Studio Monitor*, *Front Stage (IEM)*, *3D Wide Stage* and *3D Concert Hall*.
@@ -47,7 +47,7 @@ Nocturne is free software, released under the [GNU General Public License v3.0 o
 
 | | Windows | Linux |
 | :--- | :--- | :--- |
-| **Playback** | Deezer web player in a hidden **WebView2** instance (handles DRM) | WebKitGTK for the Deezer session; native FLAC / MP3 decoding in the app |
+| **Playback** | Native FLAC / MP3 for authorized clear streams. Protected tracks and playback failures use **WebView2**. | WebKitGTK for the Deezer session; native FLAC / MP3 decoding in the app |
 | **Audio output** | **WASAPI** Shared or Exclusive | ALSA devices through CPAL |
 | **Exclusive mode** | Supported, with fallback to Shared | No separate exclusive path; uses the same stream as Shared |
 | **Output format** | Shown in diagnostics | Sample rate (Auto, 44.1–192 kHz) and bit depth (Auto, 16, 24, 32-bit float) are selectable; if the request can't be met, the active format is shown |
@@ -62,6 +62,8 @@ Official builds are published only on [GitHub Releases](https://github.com/egeha
 2. Run the setup wizard to install or update Nocturne.
 
 The **Microsoft Edge WebView2 Runtime** is required (pre-installed on Windows 11).
+
+Windows tries native playback first. To force the web player, set `NOCTURNE_PLAYBACK_BACKEND=webview` before launching Nocturne. Remove the variable to restore automatic selection. The audio quality badge shows which backend is active.
 
 #### Linux (`x86_64`, `glibc` 2.39 or newer)
 
@@ -187,7 +189,7 @@ Nocturne özgür bir yazılımdır; [GNU Genel Kamu Lisansı v3.0 veya sonrası]
 ### ✨ Öne Çıkan Özellikler
 
 * **Yerel Arayüz (GPUI):** GPU hızlandırmalı görüntüleme, albüm kapağına göre ambiyans aydınlatması ve beş tema: *Nocturne Obsidian*, *AMOLED Pure Black*, *Midnight Nebula*, *Studio Warm Vinyl* ve *Nordic Slate*.
-* **Ses önbelleği ve çevrimdışı mod (Linux):** Çalınan parçalar `~/.local/share/Nocturne/cache/audio_cache` altında XChaCha20-Poly1305 ile şifreli saklanır. Kuruluma özel anahtar anahtarlığınızda (Secret Service), anahtarlık yoksa yalnızca sizin okuyabildiğiniz `~/.config/Nocturne/audio_cache.key` dosyasında durur. Bir parça tamamen indiğinde önbelleğe alınır. Windows sesi Deezer web oynatıcısından çaldığı için iki özellik de Windows'ta yoktur.
+* **Ses önbelleği ve çevrimdışı mod (Linux):** Çalınan parçalar `~/.local/share/Nocturne/cache/audio_cache` altında XChaCha20-Poly1305 ile şifreli saklanır. Kuruluma özel anahtar anahtarlığınızda (Secret Service), anahtarlık yoksa yalnızca sizin okuyabildiğiniz `~/.config/Nocturne/audio_cache.key` dosyasında durur. Bir parça tamamen indiğinde önbelleğe alınır. Windows'ta çevrimdışı mod yoktur; önbellek yalnızca yerel oynatılan parçaları kapsar ve `%LOCALAPPDATA%\Nocturne\config.json` içinde `"audio_cache_enabled": true` yapılmadıkça kapalıdır.
 * **Ses & DSP:**
   * Ön yükselteç (preamp), yerleşik ön ayarlar (*Flat*, *Harman Over-Ear*, *Vocal & Acoustic* ve diğerleri) ve kendi kaydettiğiniz ön ayarlarla **10 Bantlı Ekolayzer** (`32 Hz` – `16 kHz`).
   * **Uzamsal ses** modları: *Subtle Crossfeed*, *Studio Monitor*, *Front Stage (IEM)*, *3D Wide Stage* ve *3D Concert Hall*.
@@ -209,7 +211,7 @@ Nocturne özgür bir yazılımdır; [GNU Genel Kamu Lisansı v3.0 veya sonrası]
 
 | | Windows | Linux |
 | :--- | :--- | :--- |
-| **Oynatma** | Gizli bir **WebView2** örneğinde Deezer web oynatıcısı (DRM'i yönetir) | Deezer oturumu için WebKitGTK; uygulama içinde yerel FLAC / MP3 çözme |
+| **Oynatma** | İzinli, şifresiz akışlarda yerel FLAC / MP3 çözme. Korumalı içerikte veya hata durumunda **WebView2**. | Deezer oturumu için WebKitGTK; uygulama içinde yerel FLAC / MP3 çözme |
 | **Ses çıkışı** | **WASAPI** Shared veya Exclusive | CPAL üzerinden ALSA aygıtları |
 | **Exclusive mod** | Desteklenir, gerekirse Shared moda döner | Ayrı bir exclusive yol yoktur; Shared ile aynı akışı kullanır |
 | **Çıkış biçimi** | Tanılama bilgisinde gösterilir | Örnekleme hızı (Otomatik, 44.1–192 kHz) ve bit derinliği (Otomatik, 16, 24, 32-bit float) seçilebilir; istek karşılanamazsa etkin biçim gösterilir |
@@ -224,6 +226,8 @@ Resmi derlemeler yalnızca [GitHub Releases](https://github.com/egehansimarikk/n
 2. Kurulum sihirbazını çalıştırarak Nocturne'ü kurun veya güncelleyin.
 
 **Microsoft Edge WebView2 Runtime** gereklidir (Windows 11'de ön yüklü gelir).
+
+Windows önce yerel oynatmayı dener. Web oynatıcısını zorlamak için Nocturne'u başlatmadan önce `NOCTURNE_PLAYBACK_BACKEND=webview` ortam değişkenini ayarlayın. Otomatik seçime dönmek için değişkeni kaldırın. Ses kalitesi rozeti etkin oynatıcıyı gösterir.
 
 #### Linux (`x86_64`, `glibc` 2.39 veya üzeri)
 

@@ -117,7 +117,7 @@ fn atomic_write_json(target: &PathBuf, json: &str) {
 }
 
 #[cfg(windows)]
-fn dpapi_protect_string(plain: &str) -> Option<String> {
+pub(crate) fn dpapi_protect_string(plain: &str) -> Option<String> {
     use std::ffi::c_void;
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
@@ -181,7 +181,7 @@ fn dpapi_protect_string(plain: &str) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn dpapi_unprotect_string(hex_cipher: &str) -> Option<String> {
+pub(crate) fn dpapi_unprotect_string(hex_cipher: &str) -> Option<String> {
     use std::ffi::c_void;
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
